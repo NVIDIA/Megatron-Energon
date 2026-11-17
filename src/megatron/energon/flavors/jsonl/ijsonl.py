@@ -33,8 +33,8 @@ class IJsonlIndexReader:
     def __init__(self, jsonl_path: Union[EPath, str]):
         jsonl_path = EPath(jsonl_path)
         index_path = jsonl_path.with_suffix(IDX_SUFFIX, replace=False)
-        self._length = index_path.size() // 8
-        self.ijsonl = index_path.open("rb")
+        self.ijsonl, size = index_path.open_with_size()
+        self._length = size // 8
 
     def __getitem__(self, index: int) -> int:
         if index >= self._length or index < 0:

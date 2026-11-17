@@ -29,8 +29,9 @@ class EPathMappedArray(Protocol):
 class _BaseEPathMappedArray:
     path: EPath
     dtype: np.dtype
-    shape: tuple[int, ...]
+    _shape: tuple[int, ...] | None
     offset: int
+    _file: BinaryIO | None
 
     def __init__(
         self,
@@ -43,13 +44,19 @@ class _BaseEPathMappedArray:
         self.path = EPath(path)
         self.dtype = np.dtype(dtype)
         self.offset = offset
-        if shape is None:
-            assert self.path.is_file(), f"Path {self.path} is not a file"
-            shape = (self.path.size() - offset) // self.dtype.itemsize
         if isinstance(shape, int):
             shape = (shape,)
-        assert len(shape) == 1, "EPathMappedArray currently supports 1D arrays only"
-        self.shape = shape
+        assert shape is None or len(shape) == 1, (
+            "EPathMappedArray currently supports 1D arrays only"
+        )
+        self._shape = shape
+        self._file = None
+        self.open()
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        assert self._shape is not None
+        return self._shape
 
     def __enter__(self) -> "EPathMappedArray":
         self.open()
@@ -62,30 +69,27 @@ class _BaseEPathMappedArray:
         return self.shape[0]
 
     def open(self) -> None:
-        raise NotImplementedError
+        if self._file is not None:
+            return
+        stream, size = self.path.open_with_size()
+        try:
+            if self._shape is None:
+                self._shape = ((size - self.offset) // self.dtype.itemsize,)
+        except BaseException:
+            stream.close()
+            raise
+        self._file = stream
 
     def close(self) -> None:
-        raise NotImplementedError
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
 
 class EPathReadMappedArray(_BaseEPathMappedArray):
     """Seek/read implementation for EPath-backed array access."""
 
-    _file: BinaryIO | None
-
-    def __init__(
-        self,
-        path: EPath,
-        *,
-        dtype,
-        shape: int | tuple[int, ...] | None = None,
-        offset: int = 0,
-    ) -> None:
-        super().__init__(path, dtype=dtype, shape=shape, offset=offset)
-        self._file = None
-
     def __getitem__(self, index: int | slice):
-        self.open()
         if isinstance(index, slice):
             start, stop, step = index.indices(len(self))
             selected_indexes = range(start, stop, step)
@@ -119,16 +123,6 @@ class EPathReadMappedArray(_BaseEPathMappedArray):
         )
         return np.frombuffer(raw, dtype=self.dtype, count=1)[0]
 
-    def open(self) -> None:
-        if self._file is not None:
-            return
-        self._file = self.path.open("rb")
-
-    def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-
 
 class EPathNumpyMappedArray(_BaseEPathMappedArray):
     """NumPy memmap implementation for local EPath-backed array access."""
@@ -143,8 +137,8 @@ class EPathNumpyMappedArray(_BaseEPathMappedArray):
         shape: int | tuple[int, ...] | None = None,
         offset: int = 0,
     ) -> None:
-        super().__init__(path, dtype=dtype, shape=shape, offset=offset)
         self._memmap = None
+        super().__init__(path, dtype=dtype, shape=shape, offset=offset)
 
     def __getitem__(self, index: int | slice):
         self.open()
@@ -154,23 +148,31 @@ class EPathNumpyMappedArray(_BaseEPathMappedArray):
     def open(self) -> None:
         if self._memmap is not None:
             return
-        self._memmap = np.memmap(
-            self.path.local_path(),
-            dtype=self.dtype,
-            mode="r",
-            offset=self.offset,
-            shape=self.shape,
-        )
+        super().open()
+        try:
+            assert self._file is not None
+            self._memmap = np.memmap(
+                self._file,
+                dtype=self.dtype,
+                mode="r",
+                offset=self.offset,
+                shape=self.shape,
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        if self._memmap is None:
-            return
-        memmap = self._memmap
-        self._memmap = None
-        mmap_obj = getattr(memmap, "_mmap", None)
-        del memmap
-        if mmap_obj is not None:
-            mmap_obj.close()
+        try:
+            if self._memmap is not None:
+                memmap = self._memmap
+                self._memmap = None
+                mmap_obj = getattr(memmap, "_mmap", None)
+                del memmap
+                if mmap_obj is not None:
+                    mmap_obj.close()
+        finally:
+            super().close()
 
 
 def map_epath(
@@ -190,18 +192,15 @@ def map_epath(
             from megatron.energon.local_copy import ensure_local_copy
 
             path = ensure_local_copy(path)
-        result: EPathMappedArray = EPathNumpyMappedArray(
+        return EPathNumpyMappedArray(
             path,
             dtype=dtype,
             shape=shape,
             offset=offset,
         )
-    else:
-        result = EPathReadMappedArray(
-            path,
-            dtype=dtype,
-            shape=shape,
-            offset=offset,
-        )
-    result.open()
-    return result
+    return EPathReadMappedArray(
+        path,
+        dtype=dtype,
+        shape=shape,
+        offset=offset,
+    )

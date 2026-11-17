@@ -19,6 +19,16 @@ Protocol handlers may also compose an auxiliary path with a primary path, as use
 datasets. Keep the original dataset path in configuration and provenance even when bytes are served from a
 cache or auxiliary location.
 
+## Opening a file with its size
+
+Use `stream, size_bytes = path.open_with_size()` when a reader needs both an open file and its
+length. The default mode is `"rb"`; `"r"` is also supported, and the size is always in bytes.
+Close the returned stream when finished, for example with `with stream:`. If determining the
+size fails, the method closes the stream before raising the error.
+
+For plain POSIX files, the size describes the opened file even if its path is subsequently replaced.
+Other storage backends and metadata-provider profiles retain their path metadata size semantics.
+
 ## Mapped numeric arrays
 
 `map_epath` exposes one-dimensional typed arrays used by indexes. Its backend depends on the path and

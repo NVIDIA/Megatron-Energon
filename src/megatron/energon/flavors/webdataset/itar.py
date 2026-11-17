@@ -53,8 +53,8 @@ class TarIndexReader:
     def __init__(self, tar_path: Union[EPath, str]):
         tar_path = EPath(tar_path)
         index_path = tar_path.with_suffix(IDX_SUFFIX, replace=False)
-        self._length = index_path.size() // 8
-        self.itar = index_path.open("rb")
+        self.itar, size = index_path.open_with_size()
+        self._length = size // 8
 
     def __getitem__(self, index: int) -> int:
         if index >= self._length or index < 0:
