@@ -71,8 +71,12 @@ class RepeatDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sample]):
                 fraction = self.repeats - math.floor(self.repeats)
                 stop_after = math.floor(ds_len * fraction)
                 if self._index >= stop_after:
-                    # We restored an index and it is already past the stop_after
-                    break
+                    # We restored an index and it is already past the stop_after: this
+                    # repetition is complete. Finish it like the live path below does, so the
+                    # next pass does not start from the stale index and yield nothing.
+                    self._repetition += 1
+                    self._index = 0
+                    continue
             else:
                 stop_after = None
 
