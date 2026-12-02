@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-from typing import BinaryIO, Protocol
+from typing import Protocol
 
 import numpy as np
 
 from megatron.energon.epathlib.epath import EPath
+from megatron.energon.epathlib.reader import EPathReader
 
 
 class EPathMappedArray(Protocol):
@@ -31,18 +32,22 @@ class _BaseEPathMappedArray:
     dtype: np.dtype
     _shape: tuple[int, ...] | None
     offset: int
-    _file: BinaryIO | None
+    _file: EPathReader | None
+    _borrowed_reader: EPathReader | None
 
     def __init__(
         self,
-        path: EPath,
+        path: EPath | EPathReader,
         *,
         dtype,
         shape: int | tuple[int, ...] | None = None,
         offset: int = 0,
     ) -> None:
-        self.path = EPath(path)
+        self._borrowed_reader = path if isinstance(path, EPathReader) else None
+        self.path = EPath(path._path if isinstance(path, EPathReader) else path)
         self.dtype = np.dtype(dtype)
+        if self.dtype.hasobject:
+            raise TypeError("Mapped arrays cannot contain Python objects")
         self.offset = offset
         if isinstance(shape, int):
             shape = (shape,)
@@ -71,25 +76,30 @@ class _BaseEPathMappedArray:
     def open(self) -> None:
         if self._file is not None:
             return
-        stream, size = self.path.open_with_size()
+        reader = self._borrowed_reader
+        if reader is None:
+            reader = self.path.open_reader()
         try:
+            size = reader.size
             if self._shape is None:
                 self._shape = ((size - self.offset) // self.dtype.itemsize,)
         except BaseException:
-            stream.close()
+            if self._borrowed_reader is None:
+                reader.close()
             raise
-        self._file = stream
+        self._file = reader
 
     def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        reader, self._file = self._file, None
+        if reader is not None and self._borrowed_reader is None:
+            reader.close()
 
 
 class EPathReadMappedArray(_BaseEPathMappedArray):
-    """Seek/read implementation for EPath-backed array access."""
+    """Positional-read implementation for EPath-backed array access."""
 
     def __getitem__(self, index: int | slice):
+        self.open()
         if isinstance(index, slice):
             start, stop, step = index.indices(len(self))
             selected_indexes = range(start, stop, step)
@@ -103,25 +113,25 @@ class EPathReadMappedArray(_BaseEPathMappedArray):
             span_count = high_index - low_index + 1
 
             assert self._file is not None
-            self._file.seek(self.offset + low_index * self.dtype.itemsize)
-            raw = self._file.read(span_count * self.dtype.itemsize)
-            assert len(raw) == span_count * self.dtype.itemsize, (
+            result = np.empty(span_count, dtype=self.dtype)
+            size = self._file.readinto_at(result, self.offset + low_index * self.dtype.itemsize)
+            assert size == result.nbytes, (
                 f"Short read from {self.path}: expected {span_count * self.dtype.itemsize} bytes, "
-                f"got {len(raw)}"
+                f"got {size}"
             )
-            result = np.frombuffer(raw, dtype=self.dtype, count=span_count)
+            result.flags.writeable = False
             return result[::step]
 
         if index < 0:
             index += len(self)
         assert 0 <= index < len(self), f"Index {index} out of range [0, {len(self)})"
         assert self._file is not None
-        self._file.seek(self.offset + index * self.dtype.itemsize)
-        raw = self._file.read(self.dtype.itemsize)
-        assert len(raw) == self.dtype.itemsize, (
-            f"Short read from {self.path}: expected {self.dtype.itemsize} bytes, got {len(raw)}"
+        result = np.empty(1, dtype=self.dtype)
+        size = self._file.readinto_at(result, self.offset + index * self.dtype.itemsize)
+        assert size == self.dtype.itemsize, (
+            f"Short read from {self.path}: expected {self.dtype.itemsize} bytes, got {size}"
         )
-        return np.frombuffer(raw, dtype=self.dtype, count=1)[0]
+        return result[0]
 
 
 class EPathNumpyMappedArray(_BaseEPathMappedArray):
@@ -131,7 +141,7 @@ class EPathNumpyMappedArray(_BaseEPathMappedArray):
 
     def __init__(
         self,
-        path: EPath,
+        path: EPath | EPathReader,
         *,
         dtype,
         shape: int | tuple[int, ...] | None = None,
@@ -151,13 +161,16 @@ class EPathNumpyMappedArray(_BaseEPathMappedArray):
         super().open()
         try:
             assert self._file is not None
-            self._memmap = np.memmap(
-                self._file,
-                dtype=self.dtype,
-                mode="r",
-                offset=self.offset,
-                shape=self.shape,
-            )
+            stream = self._file._ensure_open()
+            # NumPy seeks on the stream during setup. Coordinate with cursor-based reads.
+            with self._file._lock:
+                self._memmap = np.memmap(
+                    stream,
+                    dtype=self.dtype,
+                    mode="r",
+                    offset=self.offset,
+                    shape=self.shape,
+                )
         except BaseException:
             self.close()
             raise
@@ -176,7 +189,7 @@ class EPathNumpyMappedArray(_BaseEPathMappedArray):
 
 
 def map_epath(
-    path: EPath,
+    path: EPath | EPathReader,
     *,
     dtype,
     shape: int | tuple[int, ...] | None = None,
@@ -184,14 +197,24 @@ def map_epath(
     copy_to_local: bool = False,
     use_mmap: bool = True,
 ) -> EPathMappedArray:
-    """Open an EPath-backed mapped array using mmap when possible, otherwise seek/read."""
+    """Map a path or borrow an existing reader, using mmap for local files when requested.
 
-    path = EPath(path)
-    if use_mmap and (path.is_local() or copy_to_local):
-        if copy_to_local and not path.is_local():
+    The caller owns a supplied reader and must keep it open while using the array.
+    Use a path as the source when requesting a local copy.
+    """
+
+    if isinstance(path, EPathReader):
+        if copy_to_local:
+            raise ValueError("copy_to_local requires an EPath source")
+        source_path = path._path
+    else:
+        source_path = path = EPath(path)
+
+    if use_mmap and (source_path.is_local() or copy_to_local):
+        if copy_to_local and not source_path.is_local():
             from megatron.energon.local_copy import ensure_local_copy
 
-            path = ensure_local_copy(path)
+            path = ensure_local_copy(source_path)
         return EPathNumpyMappedArray(
             path,
             dtype=dtype,

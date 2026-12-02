@@ -33,6 +33,7 @@ from megatron.energon.epathlib import (
     EPathNumpyMappedArray,
     EPathReadMappedArray,
 )
+from megatron.energon.epathlib.mapped_array import map_epath
 from megatron.energon.flavors.common.manifest.paths import (
     INDEX_SQLITE_FILENAME,
     INFO_JSON_FILENAME,
@@ -1165,6 +1166,71 @@ class TestEPath(unittest.TestCase):
 
 
 class TestEPathMappedArray(unittest.TestCase):
+    def test_backends_open_once_with_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "values.idx"
+            path.write_bytes(b"header!!" + np.asarray([10, 20, 30], dtype=np.int32).tobytes())
+            client = EPath(path).fs
+            original_open = client.open
+            streams = []
+
+            def tracked_open(*args, **kwargs):
+                stream = original_open(*args, **kwargs)
+                streams.append(stream)
+                return stream
+
+            for backend in (EPathReadMappedArray, EPathNumpyMappedArray):
+                for shape in (None, 2):
+                    with self.subTest(backend=backend.__name__, shape=shape):
+                        streams.clear()
+                        with (
+                            patch.object(client, "open", tracked_open),
+                            patch.object(
+                                EPath, "size", side_effect=AssertionError("Path size queried")
+                            ),
+                            patch.object(
+                                EPath,
+                                "is_file",
+                                side_effect=AssertionError("Path metadata queried"),
+                            ),
+                            patch.object(
+                                EPath,
+                                "local_path",
+                                side_effect=AssertionError("Path reopened for mmap"),
+                            ),
+                        ):
+                            values = backend(EPath(path), dtype=np.int32, shape=shape, offset=8)
+                            expected = [10, 20, 30] if shape is None else [10, 20]
+                            self.assertEqual(len(streams), 1)
+                            self.assertFalse(streams[0].closed)
+                            with values:
+                                self.assertEqual(values.shape, (len(expected),))
+                                self.assertEqual(values[:].tolist(), expected)
+                                self.assertEqual(values[::-1].tolist(), expected[::-1])
+                                self.assertEqual(len(streams), 1)
+                            self.assertTrue(streams[0].closed)
+                            with values:
+                                self.assertEqual(int(values[-1]), expected[-1])
+                                self.assertEqual(len(streams), 2)
+                            self.assertTrue(streams[1].closed)
+
+    def test_mapping_borrows_an_existing_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = EPath(Path(tmp) / "values.idx")
+            data = np.asarray([10, 20, 30], dtype=np.int32).tobytes()
+            path.write_bytes(data)
+            with (
+                patch.object(path.fs, "open", wraps=path.fs.open) as opened,
+                path.open_reader() as reader,
+            ):
+                for use_mmap in (True, False):
+                    with self.subTest(use_mmap=use_mmap):
+                        with map_epath(reader, dtype=np.int32, use_mmap=use_mmap) as values:
+                            self.assertEqual(values[:].tolist(), [10, 20, 30])
+                        self.assertFalse(reader.closed)
+                        self.assertEqual(reader.read_at(0, len(data)), data)
+                opened.assert_called_once()
+
     def test_local_mmap_context_manager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "values.idx"
@@ -1200,6 +1266,40 @@ class TestEPathMappedArray(unittest.TestCase):
             assert values._file is None
             assert int(values[0]) == 2
             values.close()
+
+    def test_backends_use_opened_file_after_path_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "values.idx"
+            client = EPath(path).fs
+            original_open = client.open
+
+            def replace_after_open(*args, **kwargs):
+                stream = original_open(*args, **kwargs)
+                replacement = path.with_suffix(".new")
+                np.asarray([99], dtype=np.int32).tofile(replacement)
+                os.replace(replacement, path)
+                return stream
+
+            for use_mmap in (False, True):
+                with self.subTest(use_mmap=use_mmap):
+                    np.asarray([10, 20, 30], dtype=np.int32).tofile(path)
+                    with patch.object(client, "open", replace_after_open):
+                        with EPath(path).map(dtype=np.int32, use_mmap=use_mmap) as values:
+                            self.assertEqual(len(values), 3)
+                            self.assertEqual(values[:].tolist(), [10, 20, 30])
+
+    def test_numpy_mapping_failure_closes_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = EPath(Path(tmp) / "values.idx")
+            path.write_bytes(np.asarray([10, 20], dtype=np.int32).tobytes())
+            with path.open("rb") as stream:
+                with (
+                    patch.object(path.fs, "open", return_value=stream),
+                    patch("numpy.memmap", side_effect=OSError("mapping failed")),
+                ):
+                    with self.assertRaisesRegex(OSError, "mapping failed"):
+                        path.map(dtype=np.int32)
+                self.assertTrue(stream.closed)
 
     def test_offset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
