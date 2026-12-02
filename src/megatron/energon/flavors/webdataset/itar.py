@@ -1,18 +1,26 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSD-3-Clause
 
-import contextlib
 import struct
 import tarfile
-from types import TracebackType
-from typing import BinaryIO, Generator, Optional, Tuple, Type, Union
+from functools import partial
+from io import DEFAULT_BUFFER_SIZE, BytesIO
+from types import SimpleNamespace
+from typing import BinaryIO, Generator, Tuple, Union
 
 from megatron.energon.edataclass import edataclass
-from megatron.energon.epathlib import EPath
-from megatron.energon.retry_stream import RetryReadStream
-from megatron.energon.worker_local import WorkerLocalFields
+from megatron.energon.epathlib import EPath, EPathReader
+from megatron.energon.flavors.common.offset_index import OffsetIndexReader
+from megatron.energon.reader_cache import ReaderCache
 
 IDX_SUFFIX = ".idx"
+_EXTENDED_TAR_TYPES = (
+    tarfile.GNUTYPE_LONGNAME,
+    tarfile.GNUTYPE_LONGLINK,
+    tarfile.XHDTYPE,
+    tarfile.XGLTYPE,
+    tarfile.SOLARIS_XHDTYPE,
+)
 
 
 @edataclass
@@ -46,45 +54,10 @@ class ITarRawSamplePartPointer:
     raw_byte_size: int
 
 
-class TarIndexReader:
-    _length: int
-    itar: BinaryIO
-
-    def __init__(self, tar_path: Union[EPath, str]):
-        tar_path = EPath(tar_path)
-        index_path = tar_path.with_suffix(IDX_SUFFIX, replace=False)
-        self.itar, size = index_path.open_with_size()
-        self._length = size // 8
-
-    def __getitem__(self, index: int) -> int:
-        if index >= self._length or index < 0:
-            raise IndexError(f"Index {index} out of range")
-
-        if self.itar.tell() != 8 * index:
-            self.itar.seek(8 * index)
-
-        return struct.unpack("Q", self.itar.read(8))[0]
-
-    def __iter__(self) -> Generator[int, None, None]:
-        self.itar.seek(0)
-        while True:
-            raw = self.itar.read(8)
-            if len(raw) == 0:
-                break
-            assert len(raw) == 8
-            yield struct.unpack("Q", raw)[0]
-
-    def __len__(self) -> int:
-        return self._length
-
-    def close(self):
-        self.itar.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()
+class TarIndexReader(OffsetIndexReader):
+    def __init__(self, tar_path: Union[EPath, str], *, read_ahead_windows: int = 0):
+        index_path = EPath(tar_path).with_suffix(IDX_SUFFIX, replace=False)
+        super().__init__(index_path, read_ahead_windows=read_ahead_windows)
 
 
 class TarIndexWriter:
@@ -126,70 +99,6 @@ class TarIndexWriter:
         self.close(finalize=exc_val is None)
 
 
-class SubFileReader(BinaryIO):
-    """A file-like object that reads a subfile (i.e. offset, size defined portion) of a larger
-    file."""
-
-    _pos: int
-    offset: int
-    size: int
-    stream: BinaryIO
-
-    def __init__(self, stream: BinaryIO, offset: int, size: int):
-        self.offset = offset
-        self._pos = 0
-        self.size = size
-        self.stream = stream
-        self.stream.seek(self.offset)
-
-    def read(self, n: int = -1) -> bytes:
-        if n == -1:
-            n = self.size - self._pos
-        else:
-            n = min(n, self.size - self._pos)
-        if n == 0:
-            return b""
-        read = self.stream.read(n)
-        self._pos += len(read)
-        return read
-
-    def seek(self, offset: int, whence: int = 0) -> int:
-        if whence == 0:
-            self._pos = offset
-        elif whence == 1:
-            self._pos += offset
-        elif whence == 2:
-            self._pos = self.size + offset
-        else:
-            raise ValueError("Invalid whence value")
-        self._pos = max(0, min(self._pos, self.size))
-        self.stream.seek(self.offset + self._pos)
-        return self._pos
-
-    def tell(self) -> int:
-        return self._pos
-
-    def __enter__(self) -> BinaryIO:
-        return self
-
-    def __exit__(
-        self, exc_type: Type[BaseException], exc_val: BaseException, exc_tb: TracebackType
-    ) -> None:
-        self.close()
-
-    def close(self) -> None:
-        self.stream.close()
-
-    def isatty(self) -> bool:
-        return False
-
-    def seekable(self) -> bool:
-        return True
-
-    def writable(self) -> bool:
-        return False
-
-
 def get_itar_byte_offset(
     path: Union[str, EPath],
     sample_offset: int = 0,
@@ -201,219 +110,196 @@ def get_itar_byte_offset(
         return itar[sample_offset]
 
 
-@edataclass
-class CacheEntry:
-    tar_index_reader: TarIndexReader
-    lookahead_offset: Optional[int] = None
-    lookahead_byteoffset: Optional[int] = None
+class CachedItarOffsetReader:
+    """Keep one worker-local index reader per tar file, up to cache_size files."""
 
+    tar_index_reader_cache: ReaderCache[EPath, TarIndexReader]
 
-class CachedItarOffsetReader(WorkerLocalFields):
-    """
-    This class is a high-level wrapper around TarIndexReader that caches some
-    of the recent lookups for faster access. It is designed for the case when
-    you need to read multiple offsets from the same tar file or from multiple
-    tar files.
-
-    Args:
-        cache_size: The number of entries to keep in the cache. By default, we keep 32.
-    """
-
-    cache_size: int
-    tar_index_reader_cache: dict[tuple[str, int], CacheEntry]
-
-    _worker_local_fields = {"tar_index_reader_cache": dict}
-
-    def __init__(self, cache_size: int = 32):
-        # Maps (tar_file, current_offset) -> CacheEntry
-        self.tar_index_reader_cache = {}
-        self.cache_size = cache_size
-
-    def _find_or_create_entry(
-        self,
-        tar_file: Union[str, "EPath"],
-        sample_offset: int,
-    ) -> Tuple[Tuple[str, int], CacheEntry]:
-        """
-        1. If we already have a key == (tar_file, sample_offset), return it.
-        2. Otherwise, create a new entry (and evict if necessary).
-        """
-        tar_file = str(tar_file)
-        key = (tar_file, sample_offset)
-
-        # Direct hit in the cache?
-        if key in self.tar_index_reader_cache:
-            return key, self.tar_index_reader_cache[key]
-
-        # We didn't find an existing entry. Create a new one.
-        # Evict if needed.
-        if len(self.tar_index_reader_cache) >= self.cache_size:
-            self._evict_one_entry()
-
-        new_reader = TarIndexReader(tar_file)
-        cache_entry = CacheEntry(tar_index_reader=new_reader)
-        self.tar_index_reader_cache[key] = cache_entry
-        return key, cache_entry
-
-    def _evict_one_entry(self):
-        """
-        Evict the 'oldest' item in the cache. Here we just pop the first item
-        returned by iter(...) in Python 3.7+ which *should* be insertion order,
-        but not strictly an LRU. For true LRU, you can use OrderedDict or similar.
-        """
-        oldest_key = next(iter(self.tar_index_reader_cache))
-        oldest_entry = self.tar_index_reader_cache.pop(oldest_key)
-        oldest_entry.tar_index_reader.close()
-
-    def _get_itar_byte_offset_with_entry(
-        self,
-        cache_entry: CacheEntry,
-        sample_offset: int,
-    ) -> Tuple[int, int]:
-        """
-        Return (start_byte_offset, length_to_next),
-        possibly using per-entry lookahead for speed.
-        """
-        tar_index_reader = cache_entry.tar_index_reader
-
-        # If offset=0, define the result as byte offset=0 for convenience
-        if sample_offset == 0:
-            result_byte_offset = 0
-        elif sample_offset == cache_entry.lookahead_offset:
-            # Reuse the previously cached byte offset from the lookahead
-            assert cache_entry.lookahead_byteoffset is not None, (
-                "Lookahead offset matched but no lookahead byte offset found."
-            )
-            result_byte_offset = cache_entry.lookahead_byteoffset
-        else:
-            # Normal random access
-            result_byte_offset = tar_index_reader[sample_offset]
-
-        # Prepare the lookahead for (sample_offset+1)
-        next_offset = sample_offset + 1
-        try:
-            cache_entry.lookahead_byteoffset = tar_index_reader[next_offset]
-            cache_entry.lookahead_offset = next_offset
-        except IndexError:
-            cache_entry.lookahead_offset = None
-            cache_entry.lookahead_byteoffset = None
-
-        # length = difference to the next offset, or 0 if none
-        if cache_entry.lookahead_byteoffset is not None:
-            length = cache_entry.lookahead_byteoffset - result_byte_offset
-        else:
-            length = 0
-
-        return result_byte_offset, length
+    def __init__(self, cache_size: int = 32, *, read_ahead_windows: int = 0):
+        self.tar_index_reader_cache = ReaderCache(
+            cache_size, partial(TarIndexReader, read_ahead_windows=read_ahead_windows)
+        )
 
     def get_itar_byte_offset(
-        self,
-        tar_file: Union[str, "EPath"],
-        sample_offset: int = 0,
+        self, tar_file: Union[str, EPath], sample_offset: int = 0
     ) -> Tuple[int, int]:
-        """
-        High-level API to get the byte offset and length for the given file & sample_offset.
-        """
-
-        # Find or create the suitable CacheEntry
-        key, entry = self._find_or_create_entry(tar_file, sample_offset)
-
-        # Use (and update) the per-entry lookahead logic
-        result_byte_offset, length = self._get_itar_byte_offset_with_entry(entry, sample_offset)
-
-        # Update cache entry with the new offset
-        self.tar_index_reader_cache.pop(key)
-        if entry.lookahead_offset is not None:
-            new_key = (str(tar_file), entry.lookahead_offset)
-            if new_key not in self.tar_index_reader_cache:
-                self.tar_index_reader_cache[new_key] = entry
-            else:
-                # Already have this entry in the cache, so we can close the reader and use the existing one
-                # TODO: We may actually may want to keep multiple readers open, because they may be multiple
-                # sequences to the same sequence.
-                entry.tar_index_reader.close()
-        else:
-            # No lookahead, so we can close the reader
-            entry.tar_index_reader.close()
-
-        return result_byte_offset, length
+        reader = self.tar_index_reader_cache[EPath(tar_file)]
+        return reader.byte_range(sample_offset)
 
     def close(self) -> None:
-        """Close all cached index readers, even if closing one of them fails."""
-        entries, self.tar_index_reader_cache = list(self.tar_index_reader_cache.values()), {}
-        with contextlib.ExitStack() as stack:
-            for entry in entries:
-                stack.callback(entry.tar_index_reader.close)
+        self.tar_index_reader_cache.close()
 
 
-class ITarFile(tarfile.TarFile):
-    """This class is a subclass of tarfile.TarFile that allows for reading a tarfile,
-    with random access while keeping the file open.
+class _MissingTarMetadata(Exception):
+    end: int
 
-    Usage:
-        with open(filename, "rb") as fileobj:
-            with ITarFile.open(fileobj=fileobj, mode="r:") as f:
-                f.offset = 101888
-                tarinfo = f.next()
-                print(tarinfo.name)
-                member_bytes = f.extractfile(tarinfo)
+    def __init__(self, end: int):
+        self.end = end
 
-                # Read more offsets here ...
+
+class _TarMetadata(BytesIO):
+    """Decode metadata in memory without giving tarfile access to the source."""
+
+    def read(self, size=-1):
+        if size >= 0 and self.tell() + size > len(self.getbuffer()):
+            raise _MissingTarMetadata(self.tell() + size)
+        return super().read(size)
+
+
+class ITarFile:
+    """Indexed, uncompressed tar reader with positional source I/O.
+
+    Only member iteration, offset jumps, and whole regular-member reads are
+    supported. Ordinary headers use TarInfo.frombuf; extended metadata is decoded
+    by the stdlib from an in-memory prefix, never from a source-file cursor.
+    The supplied reader is owned and closed with this object.
     """
 
-    in_init: bool
+    reader: EPathReader
+    offset: int
+    closed: bool
+    pax_headers: dict[str, str]
+    #: Header read-ahead is also available to small payload reads.
+    _buffer: tuple[int, bytes]
 
-    def __init__(self, *args, **kwargs):
-        self.in_init = True
-        try:
-            super().__init__(*args, **kwargs)
-        finally:
-            self.in_init = False
+    def __init__(self, *, reader: EPathReader):
+        self.reader = reader
+        self.offset = 0
+        self.closed = False
+        self.pax_headers = {}
+        self._buffer = (0, b"")
 
-    def next(self):
-        if self.in_init:
-            # Don't automatically read the first member
+    def _read(self, offset: int, size: int, *, metadata: bool = False) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed tar reader")
+        if offset < 0 or size < 0:
+            raise ValueError("offset and size must be non-negative")
+        start, data = self._buffer
+        if start <= offset and offset + size <= start + len(data):
+            return data[offset - start : offset - start + size]
+        if metadata and size <= DEFAULT_BUFFER_SIZE:
+            data = self.reader.read_at(offset, DEFAULT_BUFFER_SIZE)
+            self._buffer = (offset, data)
+            return data[:size]
+        return self.reader.read_at(offset, size)
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        """Read payload bytes without changing the next-header offset."""
+        return self._read(offset, size)
+
+    def _extended_header(
+        self, start: int, block: bytes, header: tarfile.TarInfo
+    ) -> tarfile.TarInfo:
+        first = header
+        metadata = bytearray()
+        while header.type in _EXTENDED_TAR_TYPES:
+            size = tarfile.BLOCKSIZE * (
+                1 + (header.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE
+            )
+            data = self._read(start + len(metadata), size, metadata=True)
+            if len(data) != size:
+                raise tarfile.ReadError("unexpected end of metadata")
+            metadata.extend(data)
+            block = self._read(start + len(metadata), tarfile.BLOCKSIZE, metadata=True)
+            if len(block) == tarfile.BLOCKSIZE and block[156:157] not in _EXTENDED_TAR_TYPES:
+                break
+            try:
+                header = tarfile.TarInfo.frombuf(block, tarfile.ENCODING, "surrogateescape")
+            except tarfile.HeaderError as exc:
+                raise tarfile.ReadError(str(exc)) from exc
+        metadata.extend(block)
+        while True:
+            try:
+                with _TarMetadata(metadata) as stream:
+                    stream.seek(tarfile.BLOCKSIZE)
+                    context = SimpleNamespace(
+                        fileobj=stream,
+                        encoding=tarfile.ENCODING,
+                        errors="surrogateescape",
+                        tarinfo=tarfile.TarInfo,
+                        offset=0,
+                        pax_headers=self.pax_headers,
+                    )
+                    # Reuse stdlib extension decoding on the header already parsed
+                    # by next(), without constructing a TarFile or parsing it again.
+                    member = first._proc_member(context)
+                    self.offset = start + context.offset
+                    self.pax_headers = context.pax_headers
+                member.offset += start
+                member.offset_data += start
+                return member
+            except _MissingTarMetadata as missing:
+                size = missing.end - len(metadata)
+                data = self._read(start + len(metadata), size, metadata=True)
+                if len(data) != size:
+                    raise tarfile.ReadError("unexpected end of metadata") from None
+                metadata.extend(data)
+                first = tarfile.TarInfo.frombuf(
+                    metadata[: tarfile.BLOCKSIZE], tarfile.ENCODING, "surrogateescape"
+                )
+            except tarfile.HeaderError as exc:
+                raise tarfile.ReadError(str(exc)) from exc
+
+    def next(self) -> tarfile.TarInfo | None:
+        block = self._read(self.offset, tarfile.BLOCKSIZE, metadata=True)
+        if not block and self.offset:
             return None
+        if block == tarfile.NUL * tarfile.BLOCKSIZE:
+            return None
+        try:
+            member = tarfile.TarInfo.frombuf(block, tarfile.ENCODING, "surrogateescape")
+        except tarfile.HeaderError as exc:
+            raise tarfile.ReadError(str(exc)) from exc
+        if (
+            self.pax_headers
+            or member.type == tarfile.GNUTYPE_SPARSE
+            or member.type in _EXTENDED_TAR_TYPES
+        ):
+            return self._extended_header(self.offset, block, member)
+        member.offset = self.offset
+        member.offset_data = self.offset + tarfile.BLOCKSIZE
+        data_size = member.size
+        if member.isdir() or member.issym() or member.islnk() or member.isdev():
+            data_size = 0
+        self.offset = member.offset_data + (
+            (data_size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE * tarfile.BLOCKSIZE
+        )
+        return member
 
-        if self.offset != self.fileobj.tell():
-            # This prevents tarfile from reading the one byte before
-            self.fileobj.seek(self.offset)
+    def read_member(self, member: tarfile.TarInfo) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed tar reader")
+        if not member.isfile():
+            raise ValueError("Only regular tar members contain sample payloads")
+        if member.sparse is None:
+            data = self.read_at(member.offset_data, member.size)
+            if len(data) != member.size:
+                raise tarfile.ReadError("unexpected end of data")
+            return data
+        result = bytearray(member.size)
+        source = member.offset_data
+        for offset, size in member.sparse:
+            if not 0 <= offset <= offset + size <= member.size:
+                raise tarfile.ReadError("invalid sparse extent")
+            data = self.read_at(source, size)
+            if len(data) != size:
+                raise tarfile.ReadError("unexpected end of sparse data")
+            result[offset : offset + size] = data
+            source += size
+        return bytes(result)
 
-        return super().next()
+    def __iter__(self) -> Generator[tarfile.TarInfo, None, None]:
+        while (member := self.next()) is not None:
+            yield member
 
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._buffer = (0, b"")
+            self.reader.close()
 
-@contextlib.contextmanager
-def open_itar(path: Union[str, EPath], byte_offset: int = 0, byte_size: Optional[int] = None):
-    """
-    Open an indexed tarfile with offset and size.
-    Args:
-        path: Path to the tarfile to open
-        byte_offset: Byte offset within the file
-        byte_size: Size of the file to read
+    def __enter__(self):
+        return self
 
-    Returns:
-        The opened tarfile
-    """
-    path = EPath(path)
-
-    # TODO: if tar file startswith(b"\x1f\x8b\x08") -> Seekable gzip file
-    with path.open("rb") as f:
-        if f.read(3) == b"\x1f\x8b\x08":
-            # Open as seekable tgz
-            raise ValueError("Seekable tgz not supported yet")
-
-    if byte_offset != 0 or byte_size is not None:
-        if byte_size is None:
-            byte_size = path.size() - byte_offset
-        with RetryReadStream(path) as stream:
-            with SubFileReader(
-                stream,
-                offset=byte_offset,
-                size=byte_size,
-            ) as fileobj:
-                with ITarFile.open(fileobj=fileobj, mode="r:") as f:
-                    yield f
-    else:
-        with RetryReadStream(path) as fileobj:
-            with ITarFile.open(fileobj=fileobj, mode="r:") as f:
-                yield f
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

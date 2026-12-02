@@ -11,6 +11,7 @@ import os
 import pickle
 import struct
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -39,6 +40,7 @@ from megatron.energon.flavors.common.manifest.paths import (
     INFO_JSON_FILENAME,
     MAIN_FOLDER_NAME,
 )
+from megatron.energon.flavors.webdataset.itar import ITarFile
 from tests.epath_s3_emulator import setup_s3_emulator
 from tests.s3_emulator.handler import S3RequestHandler
 from tests.s3_emulator.test import s3_emulator
@@ -526,6 +528,36 @@ class TestEPathS3PositionalReads(unittest.TestCase):
                         {key: value for key, value in counts.items() if isinstance(key, tuple)},
                         {key: value for key, value in baseline.items() if isinstance(key, tuple)},
                     )
+
+    def test_tar_parser_and_direct_payload_reads_do_not_add_s3_requests(self):
+        buffer = io.BytesIO()
+        payloads = {"sample.txt": b"small payload", "sample.json": b"x" * 20000}
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name, data in payloads.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        self.payload = buffer.getvalue()
+        for mode in ("memory", "range", "cached_range", "disk"):
+            with self.subTest(mode=mode):
+                with self.s3_source(mode) as (path, counts):
+                    with path.open("rb", prefetch_file=mode in ("memory", "disk")) as stream:
+                        with tarfile.open(fileobj=stream, mode="r:") as archive:
+                            actual = {
+                                info.name: archive.extractfile(info).read() for info in archive
+                            }
+                            self.assertEqual(actual, payloads)
+                    baseline = counts.copy()
+                with self.s3_source(mode) as (path, counts):
+                    with ITarFile(
+                        reader=path.open_reader(prefetch_file=mode in ("memory", "disk"))
+                    ) as archive:
+                        actual = {info.name: archive.read_member(info) for info in archive}
+                        self.assertEqual(actual, payloads)
+                    for method in ("GET", "HEAD"):
+                        self.assertLessEqual(
+                            counts[method], baseline[method], (mode, counts, baseline)
+                        )
 
     def test_alternating_sequences_share_one_handle_without_extra_s3_requests(self):
         ranges = [
