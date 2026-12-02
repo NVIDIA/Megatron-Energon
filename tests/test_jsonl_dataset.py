@@ -15,6 +15,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Iterable
+from unittest.mock import patch
 
 import torch
 import webdataset as wds
@@ -34,9 +35,10 @@ from megatron.energon import (
     get_train_dataset,
     stateless,
 )
-from megatron.energon.epathlib import EPath
+from megatron.energon.epathlib import EPath, EPathReader
 from megatron.energon.flavors.common.manifest.types import ManifestSplits as WebdatasetSplits
 from megatron.energon.flavors.dataset_type import EnergonDatasetType, get_dataset_type
+from megatron.energon.flavors.jsonl.jsonl_prepare import JsonlPreparator
 from megatron.energon.tools.prepare import command as prepare_command
 from tests.epath_s3_emulator import setup_s3_emulator
 
@@ -208,6 +210,40 @@ class TestJsonlDataset(unittest.TestCase):
         filtered_keys = [key for _, data in zip(range(55), filtered_loader) for key in data.text]
         assert len(set(filtered_keys)) == 55
 
+    @unittest.skipUnless(
+        hasattr(os, "fork") and (hasattr(os, "pread") or hasattr(os, "preadv")),
+        "requires fork and positional reads",
+    )
+    def test_forked_loader_inherits_local_jsonl_handles(self):
+        parent_pid = os.getpid()
+        parent_streams = []
+        open_stream = EPathReader._open_stream
+
+        def open_in_parent(reader):
+            self.assertEqual(os.getpid(), parent_pid, "worker reopened a POSIX handle")
+            stream = open_stream(reader)
+            parent_streams.append(stream)
+            return stream
+
+        with patch.object(EPathReader, "_open_stream", open_in_parent):
+            dataset = get_train_dataset(
+                self.dataset_path / "ds1.jsonl",
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=2),
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=10,
+                task_encoder=SimpleCookingTaskEncoder(),
+                repeat=False,
+            )
+            retained = [stream for stream in parent_streams if not stream.closed]
+            self.assertEqual(len(retained), 2)
+            with get_savable_loader(dataset, pin_memory=False) as loader:
+                self.assertEqual(
+                    sorted(index for batch in loader for index in batch.idx), list(range(55))
+                )
+                self.assertTrue(all(not stream.closed for stream in retained))
+            self.assertTrue(all(stream.closed for stream in retained))
+
     def test_recipe_all(self):
         torch.manual_seed(42)
         worker_config = WorkerConfig(
@@ -315,11 +351,29 @@ class TestJsonlDataset(unittest.TestCase):
                 epochize=55 * 10,
             )
 
-            data = list(enumerate(train_dataset))
+            parent_pid = os.getpid()
+            open_stream = EPathReader._open_stream
+
+            def open_in_worker(reader):
+                self.assertNotEqual(os.getpid(), parent_pid, "remote stream opened before fork")
+                return open_stream(reader)
+
+            with patch.object(EPathReader, "_open_stream", open_in_worker), train_dataset:
+                data = list(enumerate(train_dataset))
             assert len(data) == 55 * 10, len(data)
             cnt = Counter(t for _, entry in data for t in entry.text)
             assert len(cnt) == 55 * 3
             assert all(2 <= v <= 5 for v in cnt.values())
+
+    def test_preview_skips_blank_jsonl_lines(self):
+        path = self.dataset_path / "preview.jsonl"
+        records = [b' {"idx": 0}\r\n', b'{"idx": 1}']
+        path.write_bytes(b"\n" + records[0] + b" \t\r\n" + records[1])
+
+        self.assertEqual(
+            list(JsonlPreparator.iter_dataset_content(EPath(path))),
+            [{"json": record} for record in records],
+        )
 
     def test_prepare(self):
         print("Creating new dataset")
@@ -562,20 +616,22 @@ class TestJsonlDataset(unittest.TestCase):
         self.prepare_jsonl_shard_dir(shard_dir)
         (shard_dir / "shard_1.jsonl.idx").unlink()
 
-        # Building the factory relies on the manifest and must not open every shard index.
-        factory = DefaultCrudeJsonlShardListDatasetFactory(
-            EPath(shard_dir),
-            training=False,
-            worker_config=WorkerConfig(rank=0, world_size=1, num_workers=0),
-            split_part="train",
-        )
-        assert len(factory) == 4
-        store = factory.as_file_store()
+        # Building the factory and store relies on the manifest.
+        with patch.object(EPathReader, "_open_stream") as opened:
+            factory = DefaultCrudeJsonlShardListDatasetFactory(
+                EPath(shard_dir),
+                training=False,
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=0),
+                split_part="train",
+            )
+            assert len(factory) == 4
+            store = factory.as_file_store()
+            opened.assert_not_called()
+        self.addCleanup(store.close)
         data, _source = store["1"]
         assert json.loads(data) == {"idx": 1, "txt": "1"}
         with self.assertRaisesRegex(ValueError, "Regenerate the index"):
             store["2"]
-        store.close()
 
     def test_index_freshness_ignores_mtime(self):
         shard_dir = self.dataset_path / "jsonl_shards_copied"

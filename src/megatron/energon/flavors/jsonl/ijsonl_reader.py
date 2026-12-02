@@ -9,12 +9,11 @@ from typing import (
     TypeVar,
 )
 
-from megatron.energon.epathlib import EPath
+from megatron.energon.epathlib import EPath, EPathReader
 from megatron.energon.flavors.common.reader import SamplePartFileReader
 from megatron.energon.flavors.common.sample_record import FilteredSample, IndexedRestoreKey
 from megatron.energon.flavors.jsonl.ijsonl import (
     CachedIJsonlOffsetReader,
-    IJsonlFile,
     IJsonlIndexReader,
     IJsonlSamplePointer,
 )
@@ -35,7 +34,6 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         jsonl_path: The path to the jsonl file.
         jsonl_filename: The jsonl file name.
         sample_filter: An optional filter function to select samples by their key.
-        index_cache_size: The size of the index cache.
         part_filter: An optional filter function to select the json payload part.
     """
 
@@ -46,21 +44,23 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
     part_filter: Optional[Callable[[str], bool]]
 
     cached_offset_reader: CachedIJsonlOffsetReader
-    ijsonl_file: IJsonlFile | None = None
+    ijsonl_file: EPathReader | None = None
 
     def __init__(
         self,
         jsonl_path: EPath,
         sample_filter: Optional[Callable[[str], bool]] = None,
-        index_cache_size: int = 5,
         part_filter: Optional[Callable[[str], bool]] = None,
+        *,
+        index_read_ahead_windows: int = 0,
     ):
         self.jsonl_path = jsonl_path
         self.sample_filter = sample_filter
         self.part_filter = part_filter
         self.cached_offset_reader = CachedIJsonlOffsetReader(
-            jsonl_path, cache_size=index_cache_size
+            jsonl_path, read_ahead_windows=index_read_ahead_windows
         )
+        self.ijsonl_file = jsonl_path.open_reader()
 
     def __len__(self) -> int:
         return len(self.cached_offset_reader)
@@ -102,10 +102,15 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         )
         if self.part_filter is None or self.part_filter("json"):
             if self.ijsonl_file is None:
-                self.ijsonl_file = IJsonlFile(self.jsonl_path.open("rb"))
+                self.ijsonl_file = self.jsonl_path.open_reader()
 
-            json_data = self.ijsonl_file.next(sample_pointer.byte_offset, sample_pointer.byte_size)
-            if json_data is None:
+            assert sample_pointer.byte_size > 0, (
+                "Size must contain at least the line terminator and a json object"
+            )
+            json_data = self.ijsonl_file.read_at(
+                sample_pointer.byte_offset, sample_pointer.byte_size
+            )
+            if not json_data:
                 return None
             sample["json"] = json_data
         return sample

@@ -85,8 +85,8 @@ class CrudeJsonlDatasetFactory(
 
         return IJsonlReader(
             self.path,
-            index_cache_size=parallel_shard_iters,
             part_filter=part_filter,
+            index_read_ahead_windows=parallel_shard_iters,
         )
 
     def as_file_store(self) -> FileStore:
@@ -179,9 +179,9 @@ class CrudeJsonlShardListDatasetFactory(
         return MultiJsonlReader(
             self.path,
             self.shards,
-            index_cache_size=parallel_shard_iters,
             reader_cache_size=self.reader_cache_size,
             part_filter=part_filter,
+            index_read_ahead_windows=parallel_shard_iters,
         )
 
     def as_file_store(self) -> FileStore:
