@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -32,11 +33,12 @@ from megatron.energon import (
     stateless,
 )
 from megatron.energon.dataset_config import load_config
-from megatron.energon.epathlib import EPath
+from megatron.energon.epathlib import EPath, EPathReader
 from megatron.energon.flavors import Sample
-from megatron.energon.flavors.binidx.binidx_reader import BinIdxReader, IdxReader
+from megatron.energon.flavors.binidx.binidx_reader import BinIdxReader, IdxReader, MMapIdxReader
 from megatron.energon.recipe.recipe import Recipe
 from megatron.energon.tools.prepare import command as prepare_command
+from tests.epath_s3_emulator import setup_s3_emulator
 
 # Speed up tests significantly by reducing the torch status check interval for broken worker shutdown
 try:
@@ -227,6 +229,123 @@ class TestBinIdxDataset(unittest.TestCase):
             self.assertEqual(source_info.file_names, ("1.tokens",))
             self.assertEqual(np.frombuffer(token_bytes, dtype=np.int32).tolist(), [4, 5, 6])
             reader.close()
+
+    def test_local_index_table_mappings_share_one_reader(self):
+        bin_path = self.create_binidx_dataset(self.dataset_path, num_docs=2, doc_len=3)
+        idx_path = EPath(bin_path.with_suffix(".idx"))
+        with (
+            patch.object(idx_path.fs, "open", wraps=idx_path.fs.open) as opened,
+            patch.object(
+                EPathReader, "read_at", autospec=True, side_effect=EPathReader.read_at
+            ) as read_at,
+        ):
+            reader = MMapIdxReader(idx_path)
+            try:
+                read_at.assert_called_once_with(reader._idx_file, 0, 34)
+                self.assertEqual(reader._sequence_lengths.offset, 34)
+                self.assertEqual(reader._sequence_pointers.offset, 42)
+                self.assertEqual(reader._sequence_lengths.shape, (2,))
+                self.assertEqual(reader._sequence_pointers.shape, (2,))
+                self.assertEqual([reader.length(i) for i in range(len(reader))], [3, 3])
+                self.assertEqual([reader.pointer(i) for i in range(len(reader))], [0, 12])
+                opened.assert_called_once()
+            finally:
+                reader.close()
+
+    def test_mapped_reader_reads_binidx_from_s3(self):
+        local_bin = self.create_binidx_dataset(self.dataset_path, num_docs=2, doc_len=3)
+        profile = "s3test_binidx"
+        with patch.dict(os.environ), setup_s3_emulator(profile_name=profile) as emu:
+            emu.add_file(self.dataset_path, "test/dataset")
+            bin_path = EPath(f"msc://{profile}/test/dataset/{local_bin.name}")
+            reader = BinIdxReader(bin_path)
+            try:
+                reader._lazy_idx_reader = MMapIdxReader(bin_path.with_suffix(".idx"))
+                self.assertEqual(len(reader), 2)
+                for key, tokens in (("1.tokens", [4, 5, 6]), ("0.tokens", [1, 2, 3])):
+                    data, _ = reader[key]
+                    np.testing.assert_array_equal(np.frombuffer(data, dtype=np.int32), tokens)
+            finally:
+                reader.close()
+
+    def test_reader_caches_size_without_eager_file_access(self):
+        bin_path = self.create_binidx_dataset(
+            self.dataset_path / "lazy_size", num_docs=2, doc_len=3
+        )
+        # Total size must describe the actual data file, including unindexed bytes.
+        with bin_path.open("ab") as stream:
+            stream.write(b"tail")
+        expected_size = bin_path.stat().st_size
+        source = EPath(bin_path)
+        original_open, original_size = source.fs.open, EPath.size
+
+        for size_first in (False, True):
+            with self.subTest(size_first=size_first):
+                streams = []
+
+                def tracked_open(path, *args, **kwargs):
+                    stream = original_open(path, *args, **kwargs)
+                    streams.append((path, stream))
+                    return stream
+
+                with (
+                    patch.object(source.fs, "open", tracked_open),
+                    patch.object(EPath, "size", autospec=True, side_effect=original_size) as sizes,
+                ):
+                    reader = BinIdxReader(EPath(bin_path))
+                    self.addCleanup(reader.close)
+                    self.assertEqual(streams, [])
+                    sizes.assert_not_called()
+                    if size_first:
+                        self.assertEqual(reader.get_total_size(), expected_size)
+                        self.assertEqual(reader.get_total_size(), expected_size)
+                        self.assertEqual(streams, [], "Sizing opened the data or index file")
+
+                    for key, expected in (("1.tokens", [4, 5, 6]), ("0.tokens", [1, 2, 3])):
+                        token_bytes, _ = reader[key]
+                        self.assertEqual(
+                            np.frombuffer(token_bytes, dtype=np.int32).tolist(), expected
+                        )
+                        self.assertEqual(reader.get_total_size(), expected_size)
+                        reader.close()
+                        self.assertTrue(all(stream.closed for _, stream in streams))
+
+                    self.assertEqual(sizes.call_count, int(size_first))
+                    data_streams = [stream for path, stream in streams if path == str(bin_path)]
+                    self.assertEqual(len(data_streams), 2)
+
+    def test_readers_open_each_file_once_and_close_independently(self):
+        bin_path = EPath(
+            self.create_binidx_dataset(self.dataset_path / "shared", num_docs=2, doc_len=3)
+        )
+        first, second = BinIdxReader(bin_path), BinIdxReader(bin_path)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        with patch.object(bin_path.fs, "open", wraps=bin_path.fs.open) as opened:
+            self.assertEqual(first["0.tokens"][0], second["0.tokens"][0])
+            self.assertIsNot(first._bin_file._stream, second._bin_file._stream)
+            paths = [call.args[0] for call in opened.call_args_list]
+            self.assertEqual(paths.count(str(bin_path)), 2)
+            self.assertEqual(paths.count(str(bin_path.with_suffix(".idx"))), 2)
+            first.close()
+            self.assertEqual(
+                np.frombuffer(second["1.tokens"][0], dtype=np.int32).tolist(), [4, 5, 6]
+            )
+            second.close()
+
+    def test_empty_bin_size_is_cached(self):
+        bin_path = self.create_binidx_dataset(
+            self.dataset_path / "empty_size", num_docs=0, doc_len=3
+        )
+        with (
+            patch.object(EPath, "open", side_effect=AssertionError("File opened for size")),
+            patch.object(EPath, "size", return_value=0) as sizes,
+        ):
+            reader = BinIdxReader(EPath(bin_path))
+            sizes.assert_not_called()
+            self.assertEqual(reader.get_total_size(), 0)
+            self.assertEqual(reader.get_total_size(), 0)
+            sizes.assert_called_once_with()
 
     def test_reader_rejects_truncated_bin_file(self):
         bin_path = self.create_binidx_dataset(

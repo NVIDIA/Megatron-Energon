@@ -3,18 +3,21 @@
 
 import struct
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
+from io import BytesIO
 from typing import BinaryIO, Callable, Generator, Optional, Tuple
 
 import numpy as np
 
-from megatron.energon.epathlib import EPath
-from megatron.energon.epathlib.mapped_array import EPathMappedArray
+from megatron.energon.epathlib import EPath, EPathMappedArray, EPathReader
+from megatron.energon.epathlib.mapped_array import map_epath
 from megatron.energon.flavors.common.reader import SamplePartFileReader
 from megatron.energon.flavors.common.sample_record import FilteredSample, IndexedRestoreKey
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.worker_local import WorkerLocalResource
 
 _INDEX_HEADER = b"MMIDIDX\x00\x00"
+_INDEX_HEADER_SIZE = 34
 
 # Dtype codes matching megatron.core.datasets.indexed_dataset.DType
 _DTYPE_FROM_CODE = {
@@ -93,68 +96,57 @@ class IdxReader(IIdxReader):
     Reader for .idx files that uses direct file access.
     """
 
-    _idx_file: BinaryIO
+    _idx_file: EPathReader
 
     def __init__(self, idx_path: EPath):
         self.idx_path = idx_path
-        self._idx_file = idx_path.open("rb")
+        self._idx_file = idx_path.open_reader()
         try:
-            super().__init__(self._idx_file)
+            super().__init__(BytesIO(self._idx_file.read_at(0, _INDEX_HEADER_SIZE)))
         except:
             self._idx_file.close()
             raise
 
     def length(self, idx: int) -> int:
-        self._idx_file.seek(self._length_offset + idx * 4)
-        return struct.unpack("<i", self._idx_file.read(4))[0]
+        return struct.unpack("<i", self._idx_file.read_at(self._length_offset + idx * 4, 4))[0]
 
     def pointer(self, idx: int) -> int:
-        self._idx_file.seek(self._pointer_offset + idx * 8)
-        return struct.unpack("<q", self._idx_file.read(8))[0]
+        return struct.unpack("<q", self._idx_file.read_at(self._pointer_offset + idx * 8, 8))[0]
 
     def close(self):
         self._idx_file.close()
 
 
-class MMapIdxReader(IIdxReader):
-    """
-    Reader for .idx files that uses memory mapping.
-    """
+class MMapIdxReader(IdxReader):
+    """Map both sequence tables from the reader used to parse the header."""
 
-    _idx_file: BinaryIO
+    _resources: ExitStack
     _sequence_lengths: EPathMappedArray
     _sequence_pointers: EPathMappedArray
 
     def __init__(self, idx_path: EPath):
-        self.idx_path = idx_path
-        self._idx_file = idx_path.open("rb")
-        try:
-            super().__init__(self._idx_file)
-
-            self._sequence_lengths = idx_path.map(
-                dtype=np.int32,
-                offset=self._length_offset,
-                shape=(self.sequence_count,),
+        super().__init__(idx_path)
+        with ExitStack() as resources:
+            resources.callback(self._idx_file.close)
+            if self._idx_file.size < self._pointer_offset + self.sequence_count * 8:
+                raise ValueError(f"Truncated sequence tables in {idx_path}")
+            shape = (self.sequence_count,)
+            self._sequence_lengths = resources.enter_context(
+                map_epath(self._idx_file, dtype="<i4", offset=self._length_offset, shape=shape)
             )
-            self._sequence_pointers = idx_path.map(
-                dtype=np.int64,
-                offset=self._pointer_offset,
-                shape=(self.sequence_count,),
+            self._sequence_pointers = resources.enter_context(
+                map_epath(self._idx_file, dtype="<i8", offset=self._pointer_offset, shape=shape)
             )
-        except:
-            self._idx_file.close()
-            raise
+            self._resources = resources.pop_all()
 
     def pointer(self, idx: int) -> int:
-        return self._sequence_pointers[idx]
+        return int(self._sequence_pointers[idx])
 
     def length(self, idx: int) -> int:
-        return self._sequence_lengths[idx]
+        return int(self._sequence_lengths[idx])
 
     def close(self):
-        self._sequence_lengths.close()
-        self._sequence_pointers.close()
-        self._idx_file.close()
+        self._resources.close()
 
 
 class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
@@ -165,14 +157,13 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
     _worker_local_fields = {"_lazy_idx_reader": lambda: None, "_bin_file": lambda: None}
 
     bin_path: EPath
-    _bin_size: int
+    _bin_size: int | None
     sample_filter: Optional[Callable[[str], bool]]
     part_filter: Optional[Callable[[str], bool]]
 
-    # Files are opened lazily, so forked loader workers don't share file offsets and the
-    # reader can be reused after close().
+    # Worker-local references open lazily and can be recreated after close().
     _lazy_idx_reader: IIdxReader | None = None
-    _bin_file: BinaryIO | None = None
+    _bin_file: EPathReader | None = None
 
     def __init__(
         self,
@@ -183,7 +174,7 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         self.bin_path = EPath(bin_path)
         self.sample_filter = sample_filter
         self.part_filter = part_filter
-        self._bin_size = self.bin_path.size()
+        self._bin_size = None
 
     @property
     def _idx_reader(self) -> IIdxReader:
@@ -243,9 +234,15 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         byte_length = self._idx_reader.length(idx) * self._idx_reader.dtype_size
 
         if self._bin_file is None:
-            self._bin_file = self.bin_path.open("rb")
-        self._bin_file.seek(byte_offset)
-        token_bytes = self._bin_file.read(byte_length)
+            self._bin_file = self.bin_path.open_reader()
+            if self._bin_size is None:
+                try:
+                    self._bin_size = self._bin_file.size
+                except BaseException:
+                    self._bin_file.close()
+                    self._bin_file = None
+                    raise
+        token_bytes = self._bin_file.read_at(byte_offset, byte_length)
         if len(token_bytes) != byte_length:
             raise ValueError(
                 f"Truncated or mismatched .bin file {self.bin_path}: sample {idx} expects "
@@ -270,6 +267,8 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         yield f"{sample_key}.tokens", self._idx_reader.length(idx) * self._idx_reader.dtype_size, 0
 
     def get_total_size(self) -> int:
+        if self._bin_size is None:
+            self._bin_size = self.bin_path.size()
         return self._bin_size
 
     def close(self):
