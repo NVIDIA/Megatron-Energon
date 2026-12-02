@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 from bisect import bisect_right
 from collections import OrderedDict
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Generator, Sequence, Tuple
 
@@ -47,6 +48,19 @@ def _table_row_to_dict(
     return out
 
 
+@dataclass
+class _ParquetFileEntry:
+    stream: BinaryIO
+    file: pyarrow.parquet.ParquetFile
+    users: int = 0
+
+    def close(self):
+        try:
+            self.file.close()
+        finally:
+            self.stream.close()
+
+
 class IParquetReader(
     WorkerLocalResource,
     SamplePartFileReader[FilteredSample],
@@ -64,9 +78,8 @@ class IParquetReader(
         read_columns: The columns to read.
         sample_filter: An optional filter function to select samples by their key.
         parquet_file_cache_size: The number of Parquet files to keep open at the same time.
-        disable_cache: If True, opens a fresh file for each indexed read. Otherwise, each worker
-            thread caches its own open files. Streams from :meth:`iter_slice` always open their own
-            file.
+        disable_cache: If True, opens a fresh file for each indexed read or slice. Otherwise,
+            each worker reuses its own open files and keeps active slices open until they finish.
         stream_batch_rows: The number of rows :meth:`iter_slice` decodes at a time.
     """
 
@@ -88,7 +101,7 @@ class IParquetReader(
     _total: int
 
     #: Handles belong to the reading thread and are closed on eviction or teardown.
-    _parquet_cache: OrderedDict[int, tuple[BinaryIO, pyarrow.parquet.ParquetFile]]
+    _parquet_cache: OrderedDict[int, _ParquetFileEntry]
     _worker_local_fields = {"_parquet_cache": OrderedDict}
 
     def __init__(
@@ -152,19 +165,19 @@ class IParquetReader(
         rel = self.layout.files[file_idx].rel_path
         path = self.dataset_root / rel
         raw = path.open("rb")
-        return raw, self._pq.ParquetFile(self._pa.PythonFile(raw))
+        try:
+            return raw, self._pq.ParquetFile(self._pa.PythonFile(raw))
+        except BaseException:
+            raw.close()
+            raise
 
-    def _get_parquet_file(self, file_idx: int) -> Tuple[BinaryIO, pyarrow.parquet.ParquetFile]:
-        if file_idx in self._parquet_cache:
-            self._parquet_cache.move_to_end(file_idx)
-            return self._parquet_cache[file_idx]
-        self._parquet_cache[file_idx] = self._open_parquet_file(file_idx)
-        self._parquet_cache.move_to_end(file_idx)
-        while len(self._parquet_cache) > self._parquet_cache_max:
-            old_idx, (old_raw, old_pf) = self._parquet_cache.popitem(last=False)
-            old_pf.close()
-            old_raw.close()
-        return self._parquet_cache[file_idx]
+    def _trim_parquet_cache(self, cache: OrderedDict[int, _ParquetFileEntry]) -> None:
+        # Active slice iterators may require more files than the cache limit.
+        while len(cache) > self._parquet_cache_max:
+            idle = next((idx for idx, entry in cache.items() if entry.users == 0), None)
+            if idle is None:
+                break
+            cache.pop(idle).close()
 
     def _locate_row_group(self, file_idx: int, row_in_file: int) -> Tuple[int, int]:
         """Returns the row group index and the row index within that row group."""
@@ -176,22 +189,26 @@ class IParquetReader(
     def _access_parquet_file(
         self, file_idx: int
     ) -> Generator[pyarrow.parquet.ParquetFile, None, None]:
-        """
-        Context manager to access the ParquetFile of a file.
-
-        - If caching is enabled, yields the cached ParquetFile and does not close it.
-        - If caching is disabled, opens a fresh ParquetFile for the duration of the context.
-        """
-        if not self.disable_cache:
-            yield self._get_parquet_file(file_idx)[1]
+        if self.disable_cache:
+            entry = _ParquetFileEntry(*self._open_parquet_file(file_idx))
+            try:
+                yield entry.file
+            finally:
+                entry.close()
             return
 
-        raw, pf = self._open_parquet_file(file_idx)
+        cache = self._parquet_cache
+        entry = cache.get(file_idx)
+        if entry is None:
+            entry = cache[file_idx] = _ParquetFileEntry(*self._open_parquet_file(file_idx))
+        cache.move_to_end(file_idx)
+        entry.users += 1
         try:
-            yield pf
+            self._trim_parquet_cache(cache)
+            yield entry.file
         finally:
-            pf.close()
-            raw.close()
+            entry.users -= 1
+            self._trim_parquet_cache(cache)
 
     def _get_item(self, idx: int, columns: Sequence[str] | None = None) -> dict[str, Any] | None:
         key = str(idx)
@@ -220,9 +237,7 @@ class IParquetReader(
         last_row_group, _ = self._locate_row_group(file_idx, stop - 1)
         idx = self._cumsum[file_idx] + start
         remaining = stop - start
-        # Every stream has its own file handle, cached handles may be closed while it is active
-        raw, pf = self._open_parquet_file(file_idx)
-        try:
+        with self._access_parquet_file(file_idx) as pf:
             for batch in pf.iter_batches(
                 batch_size=self._stream_batch_rows,
                 row_groups=list(range(first_row_group, last_row_group + 1)),
@@ -244,9 +259,6 @@ class IParquetReader(
                 if remaining == 0:
                     return
             raise RuntimeError(f"Parquet file {self.layout.files[file_idx].rel_path} ended early")
-        finally:
-            pf.close()
-            raw.close()
 
     def _make_sample(
         self, idx: int, file_idx: int, cols: Sequence[str], row: dict[str, Any]
@@ -328,6 +340,5 @@ class IParquetReader(
 
     def close(self) -> None:
         while self._parquet_cache:
-            _, (raw, pf) = self._parquet_cache.popitem(last=False)
-            pf.close()
-            raw.close()
+            _, entry = self._parquet_cache.popitem(last=False)
+            entry.close()
