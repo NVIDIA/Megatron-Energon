@@ -1358,6 +1358,72 @@ class TestDataset(unittest.TestCase):
         # TODO: This should be exactly 60. There is a corresponding TODO in the repeat_dataset.py
         assert len(data) == 58, len(data)
 
+    def test_recipe_fractional_epochs_restore_at_dataset_end(self):
+        """A loader restored right after the last sample a dataset contributes to an epoch must
+        continue like the uninterrupted loader, also in the following epochs."""
+        torch.manual_seed(42)
+        worker_config = WorkerConfig(
+            rank=0,
+            world_size=1,
+            num_workers=0,
+            seed_offset=42,
+        )
+
+        fractional_epochs_recipe_path = self.dataset_path / "recipe_fractional_epochs.yaml"
+        with open(fractional_epochs_recipe_path, "w") as f:
+            f.write(
+                "\n".join(
+                    [
+                        "__module__: megatron.energon",
+                        "__class__: Recipe",
+                        "splits:",
+                        "  train:",
+                        "    blend_epochized:",
+                        "      - repetitions: 0.7",
+                        "        path: ds1",
+                        "      - repetitions: 1.5",
+                        "        path: ds2",
+                    ]
+                )
+            )
+
+        def new_loader():
+            return get_savable_loader(
+                get_train_dataset(
+                    fractional_epochs_recipe_path,
+                    worker_config=worker_config,
+                    batch_size=1,
+                    shuffle_buffer_size=None,
+                    shuffle_over_epochs_multiplier=None,
+                    parallel_shard_iters=1,
+                    max_samples_per_sequence=None,
+                ),
+            )
+
+        # Per epoch, ds1 (texts 0..54) yields 0.7 * 55 = 38 samples and ds2 (texts 100..154)
+        # yields 1.5 * 55 = 82 samples.
+        epoch_size = 38 + 82
+        for name, is_from_dataset, samples_per_epoch in (
+            ("ds1", lambda text: int(text) < 100, 38),
+            ("ds2", lambda text: int(text) >= 100, 82),
+        ):
+            with self.subTest(dataset=name):
+                loader = new_loader()
+                dataset_samples = 0
+                for sample in loader:
+                    dataset_samples += is_from_dataset(sample.text[0])
+                    if dataset_samples == samples_per_epoch:
+                        # Stop right after the last sample of the dataset in the first epoch
+                        break
+                state = loader.save_state_rank()
+                # Continue for the rest of the epoch and two more epochs
+                order = [data.text for idx, data in zip(range(3 * epoch_size), loader)]
+
+                loader = new_loader()
+                loader.restore_state_rank(state)
+                order_rest = [data.text for idx, data in zip(range(len(order)), loader)]
+                assert order == order_rest
+
     @patch.object(WatchdogDataset, "_watchdog_trigger")
     def test_watchdog_dataset(self, mock_watchdog_trigger):
         class TestTaskEncoder(DefaultTaskEncoder):
