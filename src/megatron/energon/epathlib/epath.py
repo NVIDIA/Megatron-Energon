@@ -19,7 +19,6 @@ from typing import (
 )
 
 import multistorageclient as msc
-from multistorageclient.file import PosixFile
 
 from megatron.energon.deprecation import warn_deprecated
 from megatron.energon.epathlib.reader import EPathReader
@@ -224,53 +223,6 @@ class EPath:
         Close the reader when finished.
         """
         return EPathReader(self, prefetch_file=prefetch_file)
-
-    @overload
-    def open_with_size(
-        self,
-        mode: Literal["rb"] = "rb",
-        *,
-        prefetch_file: bool = False,
-    ) -> Tuple[BinaryIO, int]: ...
-
-    @overload
-    def open_with_size(
-        self,
-        mode: Literal["r"],
-        *,
-        prefetch_file: bool = False,
-    ) -> Tuple[TextIO, int]: ...
-
-    def open_with_size(
-        self,
-        mode: Literal["r", "rb"] = "rb",
-        *,
-        prefetch_file: bool = False,
-    ) -> Tuple[Union[TextIO, BinaryIO], int]:
-        """Open for reading and return the stream and its size in bytes.
-
-        Plain MSC POSIX files are sized through the opened descriptor, avoiding
-        a separate path metadata query. Metadata-provider and other streams use
-        :meth:`size`. No data is read and the stream position is preserved.
-
-        The caller owns the returned stream. If sizing fails, it is closed here.
-        """
-        stream = self.open(mode, prefetch_file=prefetch_file)
-        try:
-            # MSC ObjectFile.fileno() can return a dummy temporary descriptor.
-            # Restrict fstat to the known POSIX implementation, and preserve
-            # authoritative metadata when a metadata provider is configured.
-            if (
-                type(stream) is PosixFile
-                and getattr(stream._storage_client, "_metadata_provider", True) is None
-            ):
-                size = os.fstat(stream.fileno()).st_size
-            else:
-                size = self.size()
-            return stream, size
-        except BaseException:
-            stream.close()
-            raise
 
     def map(
         self,
