@@ -1,9 +1,9 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSD-3-Clause
 
-from typing import Any, Dict, Generic, Iterator, Tuple, TypeVar, Union
+from typing import Any, Dict, Generic, Iterator, TypeVar
 
-from megatron.energon.flavors.base_dataset import FlexState, SavableDataset
+from megatron.energon.flavors.base_dataset import FlexState, RestoreKey, SavableDataset
 from megatron.energon.rng import WorkerRng
 from megatron.energon.worker import WorkerConfig
 from megatron.energon.wrappers.base import BaseWrapperDataset
@@ -14,6 +14,8 @@ T_sample = TypeVar("T_sample")
 
 class ShuffleBufferDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sample]):
     """Shuffle buffer for the dataset."""
+
+    _worker_local_fields = {"_state_restored": bool}
 
     size: int
     _worker_rng: WorkerRng
@@ -50,6 +52,10 @@ class ShuffleBufferDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sam
     def len_worker(self, worker_idx: int | None = None) -> int:
         return self.dataset.len_worker(worker_idx)
 
+    def set_skip_mode(self, active: bool) -> None:
+        # This stage needs materialized inputs to decide routing or buffer future outputs.
+        self.dataset.set_skip_mode(False)
+
     def __iter__(self) -> Iterator[T_sample]:
         if not self._state_restored:
             # A new iteration starts a new pass, even if the previous one was not iterated to its
@@ -76,7 +82,7 @@ class ShuffleBufferDataset(BaseWrapperDataset[T_sample, T_sample], Generic[T_sam
             yield self._active_buffer.pop(pop_idx)
         self._source_exhausted = False
 
-    def restore_sample(self, restore_key: Tuple[Union[str, int, tuple], ...]) -> T_sample:
+    def restore_sample(self, restore_key: RestoreKey) -> T_sample:
         return self._active_buffer.restore_sample(restore_key)
 
     def config(self) -> Dict[str, Any]:

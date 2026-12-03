@@ -5,7 +5,10 @@ import dataclasses
 import functools
 import inspect
 from abc import ABC
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import is_dataclass
+from threading import local
 from types import MethodType
 from typing import (
     Any,
@@ -32,6 +35,7 @@ from typing_extensions import ParamSpec
 from megatron.energon.cache import CachePool, DecodeFileStore, FileStore
 from megatron.energon.cache.base import PrimaryFileStore
 from megatron.energon.edataclass import edataclass
+from megatron.energon.errors import FatalSampleError
 from megatron.energon.flavors import (
     CrudeSample,
     CrudeWebdataset,
@@ -40,20 +44,19 @@ from megatron.energon.flavors import (
     SampleDecoder,
     SavableDataset,
 )
-from megatron.energon.flavors.base_dataset import ExtendableDataclassMixin
+from megatron.energon.flavors.base_dataset import ExtendableDataclassMixin, RestoreKey
 from megatron.energon.recipe.loader_interface import DatasetBlendMode, LoadedDataset
-from megatron.energon.rng import SystemRng
+from megatron.energon.rng import SystemRng, UserRng
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.tags import SampleTagsAlias, canonicalize_tag_kwargs
 from megatron.energon.task_encoder.cooking import Cooker
 from megatron.energon.worker import WorkerConfig
+from megatron.energon.worker_local import in_thread_worker
 from megatron.energon.wrappers import (
     BatchDataset,
     BlendDataset,
     ConcatDataset,
-    EpochizeDataset,
     GroupBatchDataset,
-    LimitDataset,
     LogSampleDataset,
     MapDataset,
     PackingDataset,
@@ -145,12 +148,35 @@ P = ParamSpec("P")
 
 @overload
 def stateless(
-    *, restore_seeds: bool = False, failure_tolerance: Optional[int] = None
+    *,
+    restore_seeds: bool = False,
+    restore_task_encoder_seeds: bool = False,
+    failure_tolerance: Optional[int] = None,
+    skip_safe: Optional[bool] = None,
 ) -> Callable[[Callable[P, T]], Callable[P, T]]: ...
 
 
 @overload
 def stateless(fn: Callable[P, T]) -> Callable[P, T]: ...
+
+
+@overload
+def stateless(
+    fn: Callable[P, T],
+    *,
+    restore_seeds: bool = False,
+    restore_task_encoder_seeds: bool = False,
+    failure_tolerance: Optional[int] = None,
+    skip_safe: Optional[bool] = None,
+) -> Callable[P, T]: ...
+
+
+def skip_safe(fn: Callable[P, T]) -> Callable[P, T]:
+    """Decorator to mark a task encoder function as safe to elide in skip mode."""
+    if inspect.isgeneratorfunction(fn):
+        raise ValueError("Generator functions cannot be skip-safe")
+    setattr(fn, "__skip_safe__", True)
+    return fn
 
 
 def sample_size_metric(
@@ -190,116 +216,112 @@ def get_sample_size_metric_stage(fn: Callable) -> SampleSizeMetricStage | None:
     return getattr(fn, "__sample_size_metric_stage__", None)
 
 
+# Note: The ContextVar is always local to the current stacktrace.
+_seeded_task_encoder: ContextVar[object | None] = ContextVar("seeded_task_encoder", default=None)
+
+
+@contextmanager
+def _task_encoder_seed_scope(encoder):
+    token = _seeded_task_encoder.set(encoder)
+    try:
+        yield
+    finally:
+        _seeded_task_encoder.reset(token)
+
+
 def stateless(
     fn: Optional[Callable[..., T]] = None,
     *,
     restore_seeds: bool = False,
+    restore_task_encoder_seeds: bool = False,
     failure_tolerance: Optional[int] = None,
+    skip_safe: Optional[bool] = None,
 ) -> Union[Callable[[Callable[..., T]], Callable[..., T]], Callable[..., T]]:
-    """Decorator to mark a function of the task encoder as restorable.
+    """Mark a task encoder function as restorable.
 
-    Args:
-        fn: The function to decorate.
-        restore_seeds: Whether to restore the seeds for the function. I.e. the seeds are set
-            from the sample index and the worker seed, such that they can be restored when a sample
-            is restored from that function.
-        failure_tolerance: The number of consecutive exceptions that are handled, after which a `FatalSampleError` is
-            raised for this function. Set to 0 to disable.
-
-    Usage:
-
-    .. code-block:: python
-
-        @stateless
-        def encode_sample(self, sample: T_sample) -> T_encoded_sample:
-            ...
-
-        # Or if randomness is used (e.g. for augmentations):
-        @stateless(restore_seeds=True)
-        def encode_sample(self, sample: T_sample) -> T_encoded_sample:
-            ...
-
+    ``restore_seeds`` scopes the process-global CPU RNGs to the sample and is
+    supported by main and fork workers. Use ``restore_task_encoder_seeds`` and
+    ``self.rng`` to scope independent RNGs in a thread worker.
     """
-
+    if restore_seeds and restore_task_encoder_seeds:
+        raise ValueError("Choose either process-global or task encoder RNGs")
     if fn is None:
         return lambda f: stateless(
-            f, restore_seeds=restore_seeds, failure_tolerance=failure_tolerance
+            f,
+            restore_seeds=restore_seeds,
+            restore_task_encoder_seeds=restore_task_encoder_seeds,
+            failure_tolerance=failure_tolerance,
+            skip_safe=skip_safe,
         )
-    if restore_seeds:
-        worker_seed = None
+    if restore_seeds or restore_task_encoder_seeds:
+        original = fn
 
-        @functools.wraps(fn)
-        def seed_wrapper_generator(self, *args, **kwargs):
-            nonlocal worker_seed
-            if worker_seed is None:
-                worker_seed = WorkerConfig.active_worker_config.worker_seed()
+        def rng_for(encoder):
+            if restore_seeds and in_thread_worker():
+                raise FatalSampleError(
+                    "Thread workers require restore_task_encoder_seeds and self.rng"
+                )
+            return SystemRng if restore_seeds else encoder.rng
 
-            # Save the RNG states and set the new seed
-            outer_rng_state = SystemRng.save_state()
+        def scope(encoder):
+            return (
+                _task_encoder_seed_scope(encoder) if restore_task_encoder_seeds else nullcontext()
+            )
 
-            # Before constructing the generator and before the first
-            # iteration, set inner RNG based on seed computed
-            # from worker_seed and current sample index
-            SystemRng.seed_args(worker_seed, self.current_sample_index)
+        def seed_rng(rng: type[SystemRng] | UserRng) -> None:
+            worker_config = WorkerConfig.active_worker_config
+            rng.seed_args(worker_config.worker_seed(), worker_config.active_worker_invocation_index)
 
-            it = iter(fn(self, *args, **kwargs))
-
-            inner_rand_state = None
-
-            while True:
-                if inner_rand_state is not None:
-                    # Restore inner random state before calling the generator
-                    # This will not be done on the first iteration
-                    SystemRng.restore_state(inner_rand_state)
-
+        @functools.wraps(original)
+        def wrap(encoder, *args, **kwargs):
+            with scope(encoder):
+                rng = rng_for(encoder)
+                outer_state = rng.save_state()
                 try:
-                    # Now call the generator. This will yield the sample
-                    # But note it may also throw an exception or a StopIteration
-                    sample = next(it)
-
-                    # Save inner random state after calling the generator
-                    inner_rand_state = SystemRng.save_state()
-                except StopIteration:
-                    # We're stopping here, but the outer random state
-                    # will be restored before returning (in finally below)
-                    break
+                    seed_rng(rng)
+                    return original(encoder, *args, **kwargs)
                 finally:
-                    # Restore outer rand state before yielding or when an exception was raised
-                    SystemRng.restore_state(outer_rng_state)
+                    rng.restore_state(outer_state)
 
-                # Now yield the sample.
-                # This will give control back to the caller who may
-                # change the random state.
-                yield sample
-
-                # Save outer random state after yielding
-                outer_rng_state = SystemRng.save_state()
-
-        @functools.wraps(fn)
-        def seed_wrapper(self, *args, **kwargs):
-            nonlocal worker_seed
-            if worker_seed is None:
-                worker_seed = WorkerConfig.active_worker_config.worker_seed()
-
-            # Save the RNG states and set the new seed
-            rng_state = SystemRng.save_state()
-
-            SystemRng.seed_args(worker_seed, self.current_sample_index)
-
+        @functools.wraps(original)
+        def wrap_generator(encoder, *args, **kwargs):
+            with scope(encoder):
+                rng = rng_for(encoder)
+                outer_state = rng.save_state()
+                try:
+                    seed_rng(rng)
+                    inner_state = rng.save_state()
+                    iterator = iter(original(encoder, *args, **kwargs))
+                finally:
+                    rng.restore_state(outer_state)
             try:
-                return fn(self, *args, **kwargs)
+                while True:
+                    with scope(encoder):
+                        outer_state = rng.save_state()
+                        try:
+                            rng.restore_state(inner_state)
+                            sample = next(iterator)
+                            inner_state = rng.save_state()
+                        except StopIteration:
+                            return
+                        finally:
+                            rng.restore_state(outer_state)
+                    yield sample
             finally:
-                # Restore the RNGs
-                SystemRng.restore_state(rng_state)
+                with scope(encoder):
+                    outer_state = rng.save_state()
+                    try:
+                        rng.restore_state(inner_state)
+                        iterator.close()
+                    finally:
+                        rng.restore_state(outer_state)
 
-        if inspect.isgeneratorfunction(fn):
-            setattr(seed_wrapper_generator, "__stateless__", True)
-            return seed_wrapper_generator
-        else:
-            setattr(seed_wrapper, "__stateless__", True)
-            return seed_wrapper
-
+        fn = wrap_generator if inspect.isgeneratorfunction(original) else wrap
     setattr(fn, "__stateless__", True)
+    if skip_safe is not None:
+        if skip_safe and inspect.isgeneratorfunction(fn):
+            raise ValueError("Generator functions cannot be skip-safe")
+        setattr(fn, "__skip_safe__", skip_safe)
     if failure_tolerance is not None:
         setattr(fn, "__failure_tolerance__", failure_tolerance)
     return fn
@@ -308,6 +330,11 @@ def stateless(
 def get_stateless(fn: Callable) -> bool:
     """Get whether a function is stateless."""
     return getattr(fn, "__stateless__", False)
+
+
+def get_skip_safe(fn: Callable) -> bool:
+    """Get whether a function can be elided while advancing skipped outputs."""
+    return getattr(fn, "__skip_safe__", False)
 
 
 def get_failure_tolerance(fn: Callable, default_failure_tolerance: Optional[int] = None) -> int:
@@ -323,9 +350,8 @@ class Batch(SampleTagsAlias, PinMemoryMixin, ExtendableDataclassMixin):
 
     #: Uniquely identifies each sample in the dataset.
     __key__: list[str]
-    #: Key for restoring the sample. This is used to restore the sample from a checkpoint. It
-    # should be a (nested) tuple of strings and integers, which can be used to index the dataset.
-    __restore_key__: Tuple[Union[str, int, tuple], ...]
+    #: Typed address for reconstructing this batch. None if the batch has no restore address.
+    __restore_key__: RestoreKey | None
 
     #: A dataset may define tags to distinguish between samples of the same sample type.
     __tags__: Optional[list[Optional[Dict[str, Any]]]] = None
@@ -439,6 +465,8 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
     #: Floor added to size-deficit credits, so every active dataset keeps a non-zero selection
     #: probability when blending by a :func:`sample_size_metric`.
     blend_sample_size_epsilon: float = 1.0
+    #: Allocated lazily on first RNG access in a worker thread.
+    _rng_by_worker: local
 
     def _is_overridden(
         self, bound_method: Callable[..., Any], bases: Optional[Sequence[Type[Any]]] = None
@@ -468,6 +496,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         return not any(getattr(base, func.__name__) is func for base in bases)
 
     @stateless
+    @skip_safe
     def cook_crude_sample(
         self,
         sample: CrudeSample,
@@ -497,6 +526,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         return cooker.cook(sample, **aux)
 
     @stateless
+    @skip_safe
     def encode_sample(
         self, sample: T_sample
     ) -> Union[T_encoded_sample, Generator[T_encoded_sample, None, None]]:
@@ -507,6 +537,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         return sample
 
     @stateless
+    @skip_safe
     def preencode_sample(
         self, sample: T_sample
     ) -> Union[T_sample, Generator[T_sample, None, None]]:
@@ -518,6 +549,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         return sample
 
     @stateless
+    @skip_safe
     def postencode_sample(
         self, sample: T_sample | PartialSample[T_sample, Any]
     ) -> T_encoded_sample:
@@ -579,6 +611,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         ]
 
     @stateless
+    @skip_safe
     def batch(self, samples: List[T_encoded_sample]) -> T_raw_batch:
         """Move a batch to a device. May raise :exc:`megatron.energon.SkipSample` to skip a batch."""
         return self._batch(samples, type(samples[0]))
@@ -595,6 +628,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         return None, None
 
     @stateless
+    @skip_safe
     def encode_batch(self, batch: T_raw_batch) -> Union[T_batch, Generator[T_batch, None, None]]:
         """Encode a batch of samples. May raise :exc:`megatron.energon.SkipSample` to skip a batch.
         Alternatively, this can be a generator that yields (or ignores) new batches."""
@@ -753,8 +787,10 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
                 select_next_pack=self.select_next_pack,
                 final_packer=self.pack_selected_samples,
                 final_packer_stateless=get_stateless(self.pack_selected_samples),
+                final_packer_skip_safe=get_skip_safe(self.pack_selected_samples),
                 sample_encoder=post_encode_fn,
                 sample_encoder_stateless=post_encode_stateless,
+                sample_encoder_skip_safe=post_encode_fn is None or get_skip_safe(post_encode_fn),
                 worker_config=worker_config,
                 select_failure_tolerance=get_failure_tolerance(
                     self.select_next_pack, self.__default_failure_tolerance__
@@ -805,8 +841,10 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             pre_packer=self.select_samples_to_pack,
             final_packer=self.pack_selected_samples,
             final_packer_stateless=get_stateless(self.pack_selected_samples),
+            final_packer_skip_safe=get_skip_safe(self.pack_selected_samples),
             sample_encoder=post_encode_fn,
             sample_encoder_stateless=post_encode_stateless,
+            sample_encoder_skip_safe=post_encode_fn is None or get_skip_safe(post_encode_fn),
             worker_config=worker_config,
             pre_packer_failure_tolerance=get_failure_tolerance(
                 self.select_samples_to_pack, self.__default_failure_tolerance__
@@ -847,6 +885,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
                     self.encode_batch,
                     worker_config=worker_config,
                     stateless_map_fn=get_stateless(self.encode_batch),
+                    map_fn_skip_safe=get_skip_safe(self.encode_batch),
                     failure_tolerance=get_failure_tolerance(
                         self.encode_batch, self.__default_failure_tolerance__
                     ),
@@ -860,6 +899,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
                     batch_size=batch_size,
                     batcher=self.batch,
                     batcher_stateless=get_stateless(self.batch),
+                    batcher_skip_safe=get_skip_safe(self.batch),
                     drop_last=batch_drop_last,
                     worker_config=worker_config,
                     failure_tolerance=get_failure_tolerance(
@@ -873,6 +913,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
                         self.encode_batch,
                         worker_config=worker_config,
                         stateless_map_fn=get_stateless(self.encode_batch),
+                        map_fn_skip_safe=get_skip_safe(self.encode_batch),
                         failure_tolerance=get_failure_tolerance(
                             self.encode_batch, self.__default_failure_tolerance__
                         ),
@@ -921,11 +962,12 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         cook_fn = functools.partial(self.cook_crude_sample, cooker=cooker, aux=aux)
         cooker.part_filter
 
-        return MapDataset(
+        mapped = MapDataset(
             dataset,
             cook_fn,
             worker_config=worker_config,
             stateless_map_fn=get_stateless(self.cook_crude_sample),
+            map_fn_skip_safe=get_skip_safe(self.cook_crude_sample) and get_skip_safe(cooker.cook),
             map_fn_config=dict(
                 cooker=dict(
                     cook=SavableDataset._function_config(cooker.cook),
@@ -935,6 +977,9 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             ),
             failure_tolerance=get_failure_tolerance(cook_fn, self.__default_failure_tolerance__),
         )
+
+        mapped.auxiliary_stores = tuple(aux.values())
+        return mapped
 
     def _load_dataset(
         self, dataset: LoadedDataset, worker_rotation_offset: int, worker_config: WorkerConfig
@@ -977,6 +1022,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
                 pre_encode_fn,
                 worker_config=worker_config,
                 stateless_map_fn=get_stateless(pre_encode_fn),
+                map_fn_skip_safe=get_skip_safe(pre_encode_fn),
                 failure_tolerance=get_failure_tolerance(
                     pre_encode_fn, self.__default_failure_tolerance__
                 ),
@@ -1100,7 +1146,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
     def _compute_rotation_offsets(
         self, datasets: List[LoadedDataset], worker_config: WorkerConfig
     ) -> List[int]:
-        global_workers = max(1, worker_config.num_workers) * worker_config.world_size
+        global_workers = worker_config.logical_worker_count()
         rotation_lengths = [len(d.dataset) for d in datasets]
         for i in range(1, len(rotation_lengths)):
             rotation_lengths[i] += rotation_lengths[i - 1]
@@ -1167,17 +1213,27 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         packing_groups = self._build_validated_packing_groups(
             datasets, packing_buffer_size, shuffle_buffer_size
         )
+        # Datasets with a zero weight are not used. They still count for the rotation offsets
+        # above, so that setting a weight to zero keeps the worker assignment of all other datasets.
+        used_groups = [
+            (packing_group, [dataset for dataset in packing_group.datasets if dataset.weight != 0])
+            for packing_group in packing_groups
+        ]
+        used_groups = [
+            (packing_group, group_ds) for packing_group, group_ds in used_groups if group_ds
+        ]
+        if len(used_groups) == 0:
+            raise ValueError("All datasets have a zero weight.")
         # Only the blends that are built need a sample size metric.
         sample_size_fn = None
-        if any(len(packing_group.datasets) > 1 for packing_group in packing_groups):
+        if any(len(group_ds) > 1 for _, group_ds in used_groups):
             sample_size_fn = self._resolve_sample_size_metric(blend_weight_unit, "sample")
         group_sample_size_fn = None
-        if len(packing_groups) > 1:
+        if len(used_groups) > 1:
             group_sample_size_fn = self._resolve_sample_size_metric(blend_weight_unit, "encoded")
 
         streams: List[tuple[SavableDataset[Any], float]] = []
-        for packing_group in packing_groups:
-            group_ds = packing_group.datasets
+        for packing_group, group_ds in used_groups:
             group_rotation_offsets = [
                 rotation_offsets_by_dataset_id[id(dataset)] for dataset in group_ds
             ]
@@ -1223,7 +1279,6 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         batch_size: Optional[int],
         batch_drop_last: bool = False,
         packing_buffer_size: PackingBufferSize = None,
-        virtual_epoch_length: int = 0,
         shuffle_buffer_size: Optional[int] = None,
         blend_mode: DatasetBlendMode = DatasetBlendMode.NONE,
         blend_weight_unit: str = DEFAULT_BLEND_WEIGHT_UNIT,
@@ -1238,7 +1293,6 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             batch_drop_last: If true, drop the last batch when smaller than ``batch_size``.
             packing_buffer_size: Packing buffer size, ``"stream"`` for pull-based packing, or
                 ``None`` to disable packing. Used as the default by :meth:`build_packing_groups`.
-            virtual_epoch_length: If positive, wraps with epochization at this length.
             shuffle_buffer_size: Shuffle buffer before encoding. Used as the default by
                 :meth:`build_packing_groups`.
             blend_mode: How leaf weights map to the inner :class:`~megatron.energon.BlendDataset`.
@@ -1270,15 +1324,6 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             batch_drop_last=batch_drop_last,
             worker_config=worker_config,
         )
-        if virtual_epoch_length > 0:
-            dataset = EpochizeDataset(
-                dataset,
-                length=virtual_epoch_length,
-                worker_config=worker_config,
-            )
-        if worker_config.should_log(level=1):
-            dataset = LogSampleDataset(dataset, mode="train", worker_config=worker_config)
-
         return dataset
 
     def _build_val_concat_encode_branch(
@@ -1355,7 +1400,6 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
         batch_size: int,
         batch_drop_last: bool = False,
         packing_buffer_size: PackingBufferSize = None,
-        limit: Optional[int] = None,
     ) -> SavableDataset[T_batch]:
         """Combines validation datasets into one batched dataset pipeline.
 
@@ -1366,7 +1410,6 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             batch_drop_last: If true, drop the last batch when smaller than ``batch_size``.
             packing_buffer_size: Packing buffer size, ``"stream"`` for pull-based packing, or
                 ``None`` to disable packing. Used as the default by :meth:`build_packing_groups`.
-            limit: If set and positive, caps the number of batches via :class:`~megatron.energon.LimitDataset`.
 
         Returns:
             The full validation :class:`~megatron.energon.flavors.SavableDataset` pipeline.
@@ -1374,7 +1417,7 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
 
         # Check if there's a CrudeWebdataset but no cookers
         for dataset in datasets:
-            if isinstance(dataset, CrudeWebdataset):
+            if isinstance(dataset.dataset, CrudeWebdataset):
                 assert self.cookers, "CrudeWebdataset found, but no cookers registered."
 
         dataset = self._build_val_concat_encode_packing_groups(
@@ -1388,16 +1431,47 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             batch_drop_last=batch_drop_last,
             worker_config=worker_config,
         )
-        if limit is not None and limit > 0:
-            dataset = LimitDataset(
-                dataset,
-                length=limit,
-                worker_config=worker_config,
-                reset_after_epoch=True,
-            )
+        return dataset
+
+    def build_processing_datasets(
+        self,
+        *,
+        datasets: List[LoadedDataset],
+        worker_config: WorkerConfig,
+    ) -> SavableDataset[T_encoded_sample]:
+        """Combines dataset leaves into one finite, unbatched processing pipeline.
+
+        Each loaded leaf is traversed once in input order. Blend weights and repetitions are
+        intentionally ignored. Cooking, pre-encoding/encoding, and post-encoding are applied,
+        while shuffling, packing, and batching are disabled.
+
+        Args:
+            datasets: Loaded leaf datasets.
+            worker_config: Worker configuration for wrapped datasets.
+
+        Returns:
+            The processing :class:`~megatron.energon.flavors.SavableDataset` pipeline.
+        """
+
+        # Check if there's a CrudeWebdataset but no cookers
+        for dataset in datasets:
+            if isinstance(dataset.dataset, CrudeWebdataset):
+                assert self.cookers, "CrudeWebdataset found, but no cookers registered."
+
+        rotation_offsets = self._compute_rotation_offsets(datasets, worker_config)
+        dataset = self._build_val_concat_encode_branch(
+            datasets=datasets,
+            worker_rotation_offsets=rotation_offsets,
+            worker_config=worker_config,
+        )
+        dataset = self._build_packing_postencode(
+            dataset,
+            packing_buffer_size=None,
+            worker_config=worker_config,
+        )
 
         if worker_config.should_log(level=2):
-            dataset = LogSampleDataset(dataset, mode="val", worker_config=worker_config)
+            dataset = LogSampleDataset(dataset, mode="processing", worker_config=worker_config)
 
         return dataset
 
@@ -1423,6 +1497,26 @@ class TaskEncoder(ABC, Generic[T_sample, T_encoded_sample, T_raw_batch, T_batch]
             "The batch_index can only be fetched within the worker, and to be usable, you must use the get_(savable_)loader methods provided from the package."
         )
         return WorkerConfig.active_worker_config.active_worker_sample_index
+
+    @property
+    def rng(self) -> UserRng:
+        """Independent RNGs scoped to a transform using ``restore_task_encoder_seeds=True``."""
+        if _seeded_task_encoder.get() is not self:
+            raise FatalSampleError(
+                "TaskEncoder.rng requires @stateless(restore_task_encoder_seeds=True)"
+            )
+        config = WorkerConfig.active_worker_config
+        if config is None:
+            raise RuntimeError("Task encoder RNGs require an active dataloader worker")
+        state = self.__dict__.get("_rng_by_worker")
+        if state is None:
+            # Concurrent first accesses must share the same thread-local container.
+            state = self.__dict__.setdefault("_rng_by_worker", local())
+        seed = config.worker_seed()
+        if getattr(state, "seed", None) != seed:
+            state.seed = seed
+            state.rng = UserRng(seed)
+        return state.rng
 
     @property
     def cache(self) -> CachePool:
@@ -1484,6 +1578,7 @@ class DefaultTaskEncoder(
         self._batch_type = batch_type
 
     @stateless
+    @skip_safe
     def encode_sample(
         self, sample: T_sample
     ) -> Union[T_encoded_sample, Generator[T_encoded_sample, None, None]]:
@@ -1512,6 +1607,7 @@ class DefaultTaskEncoder(
             raise ValueError("Unrecognized encoded sample type.")
 
     @stateless
+    @skip_safe
     def batch(self, samples: List[T_encoded_sample]) -> T_raw_batch:
         """Batch a list of samples. The default implementation uses default batching to convert
         to _batch_type."""
@@ -1527,6 +1623,7 @@ class DefaultTaskEncoder(
         )
 
     @stateless
+    @skip_safe
     def encode_batch(self, batch: T_raw_batch) -> Union[T_batch, Generator[T_batch, None, None]]:
         """Encode a batch of samples. The default implementation converts to the
         _encoded_batch_type."""
@@ -1555,6 +1652,8 @@ class AugmentTaskEncoder(
 ):
     """Augment a task encoder with additional functionality. By default, delegates everything to the
     original task encoder."""
+
+    _task_encoder: TaskEncoder[T_sample, T_encoded_sample, T_raw_batch, T_batch]
 
     def __init__(self, task_encoder: TaskEncoder[T_sample, T_encoded_sample, T_raw_batch, T_batch]):
         """Initialize the augmenting task encoder.

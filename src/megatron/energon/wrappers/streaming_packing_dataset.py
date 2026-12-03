@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import inspect
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
@@ -14,17 +15,24 @@ from typing import (
     Sequence,
     TypeVar,
     Union,
+    cast,
 )
 
 from megatron.energon.errors import ErrorContext, handle_restore_errors
 from megatron.energon.flavors.base_dataset import (
     FlexState,
+    RestoreKey,
     SavableDataset,
-    add_sample_restore_key,
     set_sample_restore_key,
 )
 from megatron.energon.worker import WorkerConfig
-from megatron.energon.wrappers.base import BaseWrapperDataset, SampleIndex, get_sample_restore_key
+from megatron.energon.wrappers.base import (
+    BaseWrapperDataset,
+    MultiWrappedRestoreKey,
+    SampleIndex,
+    WrappedRestoreKey,
+    get_sample_restore_key,
+)
 from megatron.energon.wrappers.packing_dataset import (
     PackedSamplesOutput,
     PartialSample,
@@ -37,6 +45,21 @@ T_batch_sample = TypeVar("T_batch_sample")
 T_slice = TypeVar("T_slice")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StreamingEncodePackRestoreKey(WrappedRestoreKey):
+    sample_idx: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StreamingPackingRestoreKey(MultiWrappedRestoreKey):
+    pack_idx: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StreamingPackingGenRestoreKey(StreamingPackingRestoreKey):
+    gen_idx: int
+
+
 class StreamingPackingDataset(
     BaseWrapperDataset[T_sample, T_batch_sample],
     Generic[T_sample, T_encoded_sample, T_batch_sample, T_slice],
@@ -46,6 +69,8 @@ class StreamingPackingDataset(
     Unlike :class:`PackingDataset`, this wrapper does not fill a fixed-size reading buffer.
     The selector receives an iterator and pulls only the samples it needs for the next pack.
     """
+
+    _worker_local_fields = {"_skip_mode": bool, "_state_restored": bool}
 
     select_next_pack: Callable[
         [Iterator[T_sample | PartialSample[T_sample, T_slice]]],
@@ -61,6 +86,9 @@ class StreamingPackingDataset(
     ]
     final_packer_stateless: bool
     packer_config: Optional[Union[Dict[str, Any], Callable[[], Dict[str, Any]]]]
+    select_failure_tolerance: int
+    sample_encoder_failure_tolerance: int
+    final_packer_failure_tolerance: int
 
     _carryover_buffer: SavablePartialSampleBuffer[T_sample, T_slice]
     _select_sample_index: SampleIndex
@@ -70,10 +98,13 @@ class StreamingPackingDataset(
     _source_exhausted: bool
     #: The pack whose final packer generator is being emitted, and how many outputs were emitted.
     _generator_pack_idx: Optional[int]
-    _generator_sample_keys: Optional[tuple]
+    _generator_sample_keys: tuple[RestoreKey | None, ...] | None
     _generator_offset: Optional[int]
     #: Whether the state was restored since the last iteration started (not saved).
     _state_restored: bool
+    final_packer_skip_safe: bool
+    sample_encoder_skip_safe: bool
+    _skip_mode: bool
 
     _select_failure_handler: ErrorContext
     _final_pack_failure_handler: ErrorContext
@@ -103,10 +134,12 @@ class StreamingPackingDataset(
         ],
         *,
         final_packer_stateless: bool = False,
+        final_packer_skip_safe: bool = False,
         sample_encoder: Optional[
             Callable[[T_sample | PartialSample[T_sample, T_slice]], T_encoded_sample]
         ] = None,
         sample_encoder_stateless: bool = False,
+        sample_encoder_skip_safe: bool = False,
         packer_config: Optional[Union[Dict[str, Any], Callable[[], Dict[str, Any]]]] = None,
         select_failure_tolerance: int = 100,
         final_packer_failure_tolerance: int = 100,
@@ -121,8 +154,10 @@ class StreamingPackingDataset(
                 one pack, or :class:`PackedSamplesOutput` with at most one pack plus pushback.
             final_packer: Function which combines the selected samples into a single sample.
             final_packer_stateless: If True, the final packer is stateless and restorable.
+            final_packer_skip_safe: If True, the final packer can be elided in skip mode.
             sample_encoder: Optional per-pack-member encoder, usually ``postencode_sample``.
             sample_encoder_stateless: If True, the sample encoder is stateless and restorable.
+            sample_encoder_skip_safe: If True, the sample encoder can be elided in skip mode.
             packer_config: Configuration for packer functions.
             select_failure_tolerance: Maximum selector failures or empty retries before raising.
             final_packer_failure_tolerance: Maximum number of final-packer failures.
@@ -134,8 +169,10 @@ class StreamingPackingDataset(
         self.select_next_pack = select_next_pack
         self.final_packer = final_packer
         self.final_packer_stateless = final_packer_stateless
+        self.final_packer_skip_safe = final_packer_skip_safe
         self.sample_encoder = sample_encoder
         self.sample_encoder_stateless = True if sample_encoder is None else sample_encoder_stateless
+        self.sample_encoder_skip_safe = True if sample_encoder is None else sample_encoder_skip_safe
         self.packer_config = packer_config
 
         self.select_failure_tolerance = select_failure_tolerance
@@ -176,6 +213,7 @@ class StreamingPackingDataset(
         self._generator_sample_keys = None
         self._generator_offset = None
         self._state_restored = False
+        self._skip_mode = False
 
     def restore_state(self, state: FlexState) -> None:
         super().restore_state(state)
@@ -184,6 +222,9 @@ class StreamingPackingDataset(
     def len_worker(self, worker_idx: int | None = None) -> int:
         # The real length depends on pack boundaries and partial carryover.
         return self.dataset.len_worker(worker_idx)
+
+    def set_skip_mode(self, active: bool) -> None:
+        self._skip_mode = active
 
     def _normalize_selection(
         self,
@@ -213,59 +254,56 @@ class StreamingPackingDataset(
         self,
         pack: List[T_sample | PartialSample[T_sample, Any]],
     ) -> List[T_encoded_sample | T_sample | PartialSample[T_sample, Any]]:
+        if self._skip_mode and self.sample_encoder_skip_safe and self.final_packer_skip_safe:
+            self._sample_encoder_sample_index.skip(len(pack))
+            return len(pack) * [None]
+
         if self.sample_encoder is None:
             return pack
 
         encoded_pack = []
         for sample in pack:
             input_restore_key = get_sample_restore_key(sample)
-            with self._sample_encoder_failure_handler.handle_errors(sample):
+            with self._sample_encoder_failure_handler.handle_errors(
+                sample,
+                skip_safe=self.sample_encoder_skip_safe
+                and (self._skip_mode or self.worker_config.logical_workers is not None),
+            ):
                 with self._sample_encoder_sample_index.ctx() as encode_idx:
                     encoded_sample = self.sample_encoder(sample)
                 assert not isinstance(encoded_sample, Generator), "Generator not supported"
-                if isinstance(sample, PartialSample) and input_restore_key is not None:
-                    encoded_sample = set_sample_restore_key(
-                        encoded_sample,
-                        *input_restore_key[1:],
-                        src=sample,
-                    )
                 self._sample_encoder_failure_handler.reset()
                 encoded_pack.append(
-                    add_sample_restore_key(
+                    set_sample_restore_key(
                         encoded_sample,
-                        encode_idx,
-                        src=self,
+                        None
+                        if input_restore_key is None
+                        else StreamingEncodePackRestoreKey(
+                            sample_idx=encode_idx, inner=input_restore_key
+                        ),
                     )
                 )
         return encoded_pack
 
     def _restore_pack(
         self,
-        pack_restore_keys: Sequence[Any],
+        pack_restore_keys: Sequence[RestoreKey | None],
     ) -> List[T_encoded_sample | T_sample | PartialSample[T_sample, Any]]:
         pack = []
-        for inner_idx in pack_restore_keys:
-            if self.sample_encoder is not None:
-                id, sample_idx, *inner_idx = inner_idx
-                assert id == type(self).__name__
-                assert isinstance(sample_idx, int)
-            sample = self._carryover_buffer.restore_sample(inner_idx)
-            if self.sample_encoder is not None:
-                with handle_restore_errors(self.worker_config.restore_error_handler, sample):
-                    input_sample = sample
-                    input_restore_key = get_sample_restore_key(input_sample)
-                    with self._sample_encoder_sample_index.ctx(sample_idx):
-                        sample = self.sample_encoder(sample)
-                    assert not isinstance(sample, Generator), "Generator not supported"
-                    if isinstance(input_sample, PartialSample) and input_restore_key is not None:
-                        sample = set_sample_restore_key(
-                            sample,
-                            *input_restore_key[1:],
-                            src=input_sample,
-                        )
-                    sample = add_sample_restore_key(sample, sample_idx, src=self)
+        for restore_key in pack_restore_keys:
+            if restore_key is None:
+                raise ValueError("Cannot restore a pack containing a sample without a restore key")
+            if self.sample_encoder is None:
+                pack.append(self._carryover_buffer.restore_sample(restore_key))
+                continue
 
-            pack.append(sample)
+            key = cast(StreamingEncodePackRestoreKey, restore_key)
+            sample = self._carryover_buffer.restore_sample(key.inner)
+            with handle_restore_errors(self.worker_config.restore_error_handler, sample):
+                with self._sample_encoder_sample_index.ctx(key.sample_idx):
+                    encoded_sample = self.sample_encoder(sample)
+                assert not isinstance(encoded_sample, Generator), "Generator not supported"
+                pack.append(set_sample_restore_key(encoded_sample, key))
         return pack
 
     def _finalize_pack(
@@ -282,11 +320,16 @@ class StreamingPackingDataset(
             pack_idx: The final packer sample index, if continuing a restored generator pack.
             skip_outputs: Number of generator outputs that were already emitted before restoring.
         """
-        with self._final_pack_failure_handler.handle_errors(pack):
+        with self._final_pack_failure_handler.handle_errors(
+            pack,
+            skip_safe=self.final_packer_skip_safe
+            and (self._skip_mode or self.worker_config.logical_workers is not None),
+        ):
             pack_restore_keys = tuple(get_sample_restore_key(sample) for sample in pack)
             with self._final_packing_sample_index.ctx(pack_idx) as pack_idx:
                 final_packed_sample = self.final_packer(pack)
             if isinstance(final_packed_sample, Generator):
+                assert not self.final_packer_skip_safe, "Generator in final_packer but skip_safe"
                 assert inspect.isgeneratorfunction(self.final_packer), (
                     f"Generator in {self.final_packer} but not marked as such."
                 )
@@ -304,18 +347,15 @@ class StreamingPackingDataset(
                     self._final_pack_failure_handler.reset()
                     yield set_sample_restore_key(
                         inner_batch_sample,
-                        pack_idx,
-                        pack_sub_idx,
-                        *pack_restore_keys,
-                        src=self,
+                        StreamingPackingGenRestoreKey(
+                            pack_idx=pack_idx, gen_idx=pack_sub_idx, inner=pack_restore_keys
+                        ),
                     )
             else:
                 self._final_pack_failure_handler.reset()
                 yield set_sample_restore_key(
                     final_packed_sample,
-                    pack_idx,
-                    *pack_restore_keys,
-                    src=self,
+                    StreamingPackingRestoreKey(pack_idx=pack_idx, inner=pack_restore_keys),
                 )
         self._generator_pack_idx = None
         self._generator_sample_keys = None
@@ -359,7 +399,12 @@ class StreamingPackingDataset(
                     # The selector pulled the pushback before any carryover it left unconsumed.
                     self._carryover_buffer.prepend(pushback)
                     empty_rounds = 0
-                    yield from self._finalize_pack(self._encode_pack_samples(pack))
+                    pack = self._encode_pack_samples(pack)
+                    if self._skip_mode and self.final_packer_skip_safe:
+                        self._final_packing_sample_index.skip(1)
+                        yield cast(T_batch_sample, None)
+                    else:
+                        yield from self._finalize_pack(pack)
                     continue
                 empty_rounds += 1
 
@@ -384,38 +429,23 @@ class StreamingPackingDataset(
         )
         super().assert_can_restore()
 
-    def restore_sample(self, restore_key: Any) -> T_batch_sample:
+    def restore_sample(self, restore_key: RestoreKey) -> T_batch_sample:
         self.assert_can_restore()
-        if inspect.isgeneratorfunction(self.final_packer):
-            id, pack_idx, pack_sub_idx, *pack_restore_keys = restore_key
-            assert id == type(self).__name__
-        else:
-            id, pack_idx, *pack_restore_keys = restore_key
-            assert id == type(self).__name__
-
-        pack = self._restore_pack(pack_restore_keys)
+        key = cast(StreamingPackingRestoreKey, restore_key)
+        pack = self._restore_pack(key.inner)
 
         with handle_restore_errors(self.worker_config.restore_error_handler, pack):
-            with self._final_packing_sample_index.ctx(pack_idx):
+            with self._final_packing_sample_index.ctx(key.pack_idx):
                 final_pack = self.final_packer(pack)
-            if isinstance(final_pack, Generator):
-                assert inspect.isgeneratorfunction(self.final_packer), (
-                    f"Generator in {self.final_packer} but not marked as such."
-                )
-                for cur_batch_sub_idx, (pack_idx, inner_batch_sample) in enumerate(
-                    self._final_packing_sample_index.iter_ctx(final_pack, pack_idx)
+            if isinstance(key, StreamingPackingGenRestoreKey):
+                assert isinstance(final_pack, Generator)
+                for idx, (_, sample) in enumerate(
+                    self._final_packing_sample_index.iter_ctx(final_pack, key.pack_idx)
                 ):
-                    if cur_batch_sub_idx == pack_sub_idx:
-                        return set_sample_restore_key(
-                            inner_batch_sample,
-                            pack_idx,
-                            pack_sub_idx,
-                            *pack_restore_keys,
-                            src=self,
-                        )
-                assert False, f"Pack sub-index {pack_sub_idx} not found in pack"
-            else:
-                return set_sample_restore_key(final_pack, pack_idx, *pack_restore_keys, src=self)
+                    if idx == key.gen_idx:
+                        return set_sample_restore_key(sample, key)
+                raise ValueError(f"Pack output {key.gen_idx} is missing for {key!r}")
+            return set_sample_restore_key(final_pack, key)
 
     def config(self) -> Dict[str, Any]:
         return {
@@ -441,6 +471,10 @@ class StreamingPackingDataset(
 
 
 class _StreamingSampleIterator(Generic[T_sample, T_slice]):
+    carryover_buffer: SavablePartialSampleBuffer[T_sample, T_slice]
+    source_exhausted: bool
+    source_iter: Iterator[T_sample]
+
     def __init__(
         self,
         carryover_buffer: SavablePartialSampleBuffer[T_sample, T_slice],

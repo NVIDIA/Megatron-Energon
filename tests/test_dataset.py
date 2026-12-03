@@ -205,7 +205,8 @@ class TestDataset(unittest.TestCase):
 
                     def assert_released():
                         assert open_dataset_files() == [], open_dataset_files()
-                        assert set(multiprocessing.active_children()) <= previous_children
+                        leaked = set(multiprocessing.active_children()) - previous_children
+                        assert not leaked, leaked
 
                     with get_savable_loader(dataset) as loader:
                         start_epoch(loader)
@@ -225,7 +226,7 @@ class TestDataset(unittest.TestCase):
 
         sample = CaptioningSample(
             __key__="sample",
-            __restore_key__=(),
+            __restore_key__=None,
             __subflavors__=legacy_tags,
             image=torch.empty(0),
             caption="caption",
@@ -238,7 +239,7 @@ class TestDataset(unittest.TestCase):
 
         canonical_sample = CaptioningSample(
             __key__="sample",
-            __restore_key__=(),
+            __restore_key__=None,
             __tags__=legacy_tags,
             image=torch.empty(0),
             caption="caption",
@@ -248,7 +249,7 @@ class TestDataset(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Cannot set both"):
             CaptioningSample(
                 __key__="sample",
-                __restore_key__=(),
+                __restore_key__=None,
                 __tags__={},
                 __subflavors__={},
                 image=torch.empty(0),
@@ -622,6 +623,12 @@ class TestDataset(unittest.TestCase):
         keys = [entry.__key__ for entry in get_loader(ds.build())]
         assert keys == [f"{i:06d}" for i in list(range(30, 35)) + list(range(40, 50))], keys
 
+        # The config identifies the dataset across processes, e.g. for checkpoint migration, so it
+        # must not depend on the order of a set.
+        sample_excludes = ds.config()["sample_excludes"]
+        assert len(sample_excludes) == 5
+        assert sample_excludes == sorted(sample_excludes)
+
     def test_loader(self):
         torch.manual_seed(42)
 
@@ -642,11 +649,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=10,
                 worker_config=no_worker_config,
                 parallel_shard_iters=2,
-                virtual_epoch_length=2,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=TestTaskEncoder(),
-            )
+            ),
+            epochize=2,
         )
 
         assert len(loader) == 2
@@ -802,13 +809,12 @@ class TestDataset(unittest.TestCase):
             self.dataset_path,
             batch_size=11,
             worker_config=worker_config,
-            virtual_epoch_length=12,
             shuffle_buffer_size=None,
             max_samples_per_sequence=None,
         )
-        train_loader = get_loader(train_dataset)
+        train_loader = get_loader(train_dataset, epochize=12)
 
-        assert len(train_dataset) == 12
+        assert len(train_dataset) == 8  # Unbounded dataset length.
         assert len(train_loader) == 12
         assert len(list(train_loader)) == 12
 
@@ -841,13 +847,12 @@ class TestDataset(unittest.TestCase):
             self.dataset_path,
             batch_size=11,
             worker_config=worker_config_r0,
-            virtual_epoch_length=12,
             shuffle_buffer_size=None,
             max_samples_per_sequence=None,
         )
-        train_loader = get_loader(train_dataset)
+        train_loader = get_loader(train_dataset, epochize=12)
 
-        assert len(train_dataset) == 12
+        assert len(train_dataset) == 4  # Unbounded rank-local dataset length.
         assert len(train_loader) == 12
         assert len(list(train_loader)) == 12
 
@@ -1093,8 +1098,8 @@ class TestDataset(unittest.TestCase):
                 split_part="train",
                 batch_size=2,
                 worker_config=no_worker_config,
-                limit=3,
-            )
+            ),
+            limit=3,
         )
 
         assert len(loader) == 3
@@ -1111,8 +1116,8 @@ class TestDataset(unittest.TestCase):
                 split_part="train",
                 batch_size=2,
                 worker_config=worker_config,
-                limit=3,
-            )
+            ),
+            limit=3,
         )
 
         assert len(loader) == 3
@@ -1600,7 +1605,7 @@ class TestDataset(unittest.TestCase):
             ) -> EncodedCaptioningSample:
                 return EncodedCaptioningSample(
                     __key__=",".join([sample.__key__ for sample in samples]),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack([sample.image for sample in samples]),
                     caption=torch.cat([sample.caption for sample in samples]),
                 )
@@ -1611,11 +1616,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=2,
                 packing_buffer_size=21,
                 worker_config=no_worker_config,
-                virtual_epoch_length=6,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=TestTaskEncoder(),
-            )
+            ),
+            epochize=6,
         )
 
         assert len(loader) == 6
@@ -1654,13 +1659,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=2,
                 packing_buffer_size=21,
                 worker_config=worker_config_r0,
-                virtual_epoch_length=8,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=TestTaskEncoder(),
             ),
-            checkpoint_every_min_n_samples=1,
-            checkpoint_every_sec=0,
+            epochize=8,
         )
 
         samples_r0 = list(loader_r0)
@@ -1684,13 +1687,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=2,
                 packing_buffer_size=21,
                 worker_config=worker_config_r0,
-                virtual_epoch_length=8,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=TestTaskEncoder(),
             ),
-            checkpoint_every_min_n_samples=1,
-            checkpoint_every_sec=0,
+            epochize=8,
         )
 
         loader_r0.restore_state_rank(rank_state_r0)
@@ -1739,7 +1740,7 @@ class TestDataset(unittest.TestCase):
             ) -> EncodedCaptioningSample:
                 return EncodedCaptioningSample(
                     __key__=",".join([sample.__key__ for sample in samples]),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack([sample.image for sample in samples]),
                     caption=torch.cat([sample.caption for sample in samples]),
                 )
@@ -1847,7 +1848,7 @@ class TestDataset(unittest.TestCase):
             ) -> EncodedCaptioningSample:
                 return EncodedCaptioningSample(
                     __key__=",".join(sample.__key__ for sample in samples),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack([sample.image for sample in samples]),
                     caption=torch.cat([sample.caption for sample in samples]),
                 )
@@ -1859,11 +1860,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=2,
                 packing_buffer_size=buf,
                 worker_config=no_worker_config,
-                virtual_epoch_length=4,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=task_encoder,
-            )
+            ),
+            epochize=4,
         )
 
         out = list(loader)
@@ -1971,7 +1972,7 @@ class TestDataset(unittest.TestCase):
             ) -> EncodedCaptioningSample:
                 return EncodedCaptioningSample(
                     __key__="|".join(sample.__key__ for sample in samples),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack([sample.image for sample in samples]),
                     caption=torch.cat([sample.caption for sample in samples]),
                 )
@@ -2024,7 +2025,7 @@ class TestDataset(unittest.TestCase):
                     captions.append(base_sample.caption[token_start:token_stop])
                 return EncodedCaptioningSample(
                     __key__="|".join(parts),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack(images),
                     caption=torch.cat(captions),
                 )
@@ -2072,13 +2073,11 @@ class TestDataset(unittest.TestCase):
                     batch_size=None,
                     packing_buffer_size=buffer_size,
                     worker_config=no_worker_config,
-                    virtual_epoch_length=8,
                     shuffle_buffer_size=None,
                     max_samples_per_sequence=None,
                     task_encoder=TestTaskEncoder(),
                 ),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
+                epochize=8,
             )
 
         loader = build_loader()
@@ -2110,11 +2109,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=None,
                 packing_buffer_size=buffer_size,
                 worker_config=no_worker_config,
-                virtual_epoch_length=4,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=FinalPackerTaskEncoder(),
-            )
+            ),
+            epochize=4,
         )
         final_packer_samples = list(final_packer_loader)
         assert final_packer_loader.can_restore_sample()
@@ -2178,42 +2177,41 @@ class TestDataset(unittest.TestCase):
                             repeat=repeat,
                             task_encoder=TripletTaskEncoder(),
                         ),
-                        checkpoint_every_min_n_samples=1,
-                        checkpoint_every_sec=0,
                     )
 
-                loader = build_loader()
-                outputs = []
-                states = []
-                for output in loader:
-                    outputs.append(output)
-                    states.append(loader.save_state_rank())
-                    if repeat and len(outputs) == 12:
-                        break
+                with build_loader() as loader:
+                    outputs = []
+                    states = []
+                    for output in loader:
+                        outputs.append(output)
+                        states.append(loader.save_state_rank())
+                        if repeat and len(outputs) == 12:
+                            break
 
-                keys = [output.__key__ for output in outputs]
-                assert len(set(keys)) == len(keys)
-                if not repeat:
-                    sample_keys = {
-                        key for output in keys for key in output.split("#")[0].split("|")
-                    }
-                    assert len(sample_keys) == DATASET_SIZE
-                    # Stopping right after the last output and iterating again starts a new pass.
-                    for _ in range(2):
-                        restarted = [output.__key__ for _, output in zip(keys, loader)]
-                        assert len(restarted) == len(keys)
-                        assert {
-                            key for output in restarted for key in output.split("#")[0].split("|")
-                        } == sample_keys
+                    keys = [output.__key__ for output in outputs]
+                    assert len(set(keys)) == len(keys)
+                    if not repeat:
+                        sample_keys = {
+                            key for output in keys for key in output.split("#")[0].split("|")
+                        }
+                        assert len(sample_keys) == DATASET_SIZE
+                        # Each pass must observe StopIteration before the loader starts a new epoch.
+                        for _ in range(2):
+                            restarted = [output.__key__ for output in loader]
+                            assert len(restarted) == len(keys)
+                            assert {
+                                key
+                                for output in restarted
+                                for key in output.split("#")[0].split("|")
+                            } == sample_keys
 
                 for step, state in enumerate(states):
                     expected = outputs[step + 1 :]
-                    restored_loader = build_loader()
-                    restored_loader.restore_state_rank(state)
-                    if repeat:
-                        restored = [output for _, output in zip(expected, restored_loader)]
-                    else:
-                        restored = list(restored_loader)
+                    with build_loader().with_restored_state_rank(state) as restored_loader:
+                        if repeat:
+                            restored = [output for _, output in zip(expected, restored_loader)]
+                        else:
+                            restored = list(restored_loader)
                     assert [output.__key__ for output in restored] == keys[step + 1 :], (
                         f"Restored after output {step}"
                     )
@@ -2321,7 +2319,7 @@ class TestDataset(unittest.TestCase):
             ) -> EncodedCaptioningSample:
                 return EncodedCaptioningSample(
                     __key__="|".join(sample.__key__ for sample in samples),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=torch.stack([sample.image for sample in samples]),
                     caption=torch.cat([sample.caption for sample in samples]),
                 )
@@ -2369,13 +2367,11 @@ class TestDataset(unittest.TestCase):
                     batch_size=None,
                     packing_buffer_size="stream",
                     worker_config=no_worker_config,
-                    virtual_epoch_length=8,
                     shuffle_buffer_size=None,
                     max_samples_per_sequence=None,
                     task_encoder=TestTaskEncoder(),
                 ),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
+                epochize=8,
             )
 
         loader = build_loader()
@@ -2431,7 +2427,7 @@ class TestDataset(unittest.TestCase):
             def pack_selected_samples(self, samples: list[CaptioningSample]) -> CaptioningSample:
                 return CaptioningSample(
                     __key__="|".join(sample.__key__ for sample in samples),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     image=samples[0].image,
                     caption="|".join(sample.caption for sample in samples),
                 )
@@ -2443,11 +2439,11 @@ class TestDataset(unittest.TestCase):
                 batch_size=None,
                 packing_buffer_size="stream",
                 worker_config=no_worker_config,
-                virtual_epoch_length=1,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
                 task_encoder=task_encoder,
-            )
+            ),
+            epochize=1,
         )
 
         sample = next(iter(loader))
@@ -2516,8 +2512,6 @@ class TestDataset(unittest.TestCase):
                     max_samples_per_sequence=None,
                     task_encoder=ChunkTaskEncoder(),
                 ),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
             )
 
         loader = build_loader()
@@ -2646,42 +2640,41 @@ class TestDataset(unittest.TestCase):
                             repeat=repeat,
                             task_encoder=TripletTaskEncoder(),
                         ),
-                        checkpoint_every_min_n_samples=1,
-                        checkpoint_every_sec=0,
                     )
 
-                loader = build_loader()
-                outputs = []
-                states = []
-                for output in loader:
-                    outputs.append(output)
-                    states.append(loader.save_state_rank())
-                    if repeat and len(outputs) == 12:
-                        break
+                with build_loader() as loader:
+                    outputs = []
+                    states = []
+                    for output in loader:
+                        outputs.append(output)
+                        states.append(loader.save_state_rank())
+                        if repeat and len(outputs) == 12:
+                            break
 
-                keys = [output.__key__ for output in outputs]
-                assert len(set(keys)) == len(keys)
-                if not repeat:
-                    sample_keys = {
-                        key for output in keys for key in output.split("#")[0].split("|")
-                    }
-                    assert len(sample_keys) == DATASET_SIZE
-                    # Stopping right after the last output and iterating again starts a new pass.
-                    for _ in range(2):
-                        restarted = [output.__key__ for _, output in zip(keys, loader)]
-                        assert len(restarted) == len(keys)
-                        assert {
-                            key for output in restarted for key in output.split("#")[0].split("|")
-                        } == sample_keys
+                    keys = [output.__key__ for output in outputs]
+                    assert len(set(keys)) == len(keys)
+                    if not repeat:
+                        sample_keys = {
+                            key for output in keys for key in output.split("#")[0].split("|")
+                        }
+                        assert len(sample_keys) == DATASET_SIZE
+                        # Each pass must observe StopIteration before the loader starts a new epoch.
+                        for _ in range(2):
+                            restarted = [output.__key__ for output in loader]
+                            assert len(restarted) == len(keys)
+                            assert {
+                                key
+                                for output in restarted
+                                for key in output.split("#")[0].split("|")
+                            } == sample_keys
 
                 for step, state in enumerate(states):
                     expected = outputs[step + 1 :]
-                    restored_loader = build_loader()
-                    restored_loader.restore_state_rank(state)
-                    if repeat:
-                        restored = [output for _, output in zip(expected, restored_loader)]
-                    else:
-                        restored = list(restored_loader)
+                    with build_loader().with_restored_state_rank(state) as restored_loader:
+                        if repeat:
+                            restored = [output for _, output in zip(expected, restored_loader)]
+                        else:
+                            restored = list(restored_loader)
                     assert [output.__key__ for output in restored] == keys[step + 1 :], (
                         f"Restored after output {step}"
                     )
@@ -2719,54 +2712,49 @@ class TestDataset(unittest.TestCase):
                             repeat=False,
                             task_encoder=task_encoder,
                         ),
-                        checkpoint_every_min_n_samples=1,
-                        checkpoint_every_sec=0,
                     )
 
-                loader = build_loader()
-                keys = []
-                states = []
-                for batch in loader:
-                    keys.append(batch.__key__)
-                    states.append(loader.save_state_rank())
-                sample_keys = {key.split("#")[0] for batch_keys in keys for key in batch_keys}
-                assert len(sample_keys) == DATASET_SIZE
-                assert len(keys[-1]) == DATASET_SIZE % 4
-                # Stopping right after the last batch and iterating again starts a new pass.
-                for _ in range(2):
-                    restarted = [batch.__key__ for _, batch in zip(keys, loader)]
-                    assert len(restarted) == len(keys)
-                    assert {
-                        key.split("#")[0] for batch_keys in restarted for key in batch_keys
-                    } == sample_keys
+                with build_loader() as loader:
+                    keys = []
+                    states = []
+                    for batch in loader:
+                        keys.append(batch.__key__)
+                        states.append(loader.save_state_rank())
+                    sample_keys = {key.split("#")[0] for batch_keys in keys for key in batch_keys}
+                    assert len(sample_keys) == DATASET_SIZE
+                    assert len(keys[-1]) == DATASET_SIZE % 4
+                    # Each pass must observe StopIteration before the loader starts a new epoch.
+                    for _ in range(2):
+                        restarted = [batch.__key__ for batch in loader]
+                        assert len(restarted) == len(keys)
+                        assert {
+                            key.split("#")[0] for batch_keys in restarted for key in batch_keys
+                        } == sample_keys
 
                 for step, state in enumerate(states):
-                    restored_loader = build_loader()
-                    restored_loader.restore_state_rank(state)
-                    assert [batch.__key__ for batch in restored_loader] == keys[step + 1 :], (
-                        f"Restored after batch {step}"
-                    )
+                    with build_loader().with_restored_state_rank(state) as restored_loader:
+                        restored_keys = [batch.__key__ for batch in restored_loader]
+                    assert restored_keys == keys[step + 1 :], f"Restored after batch {step}"
 
     def _check_save_restore_every_step(self, build_loader) -> List[List[str]]:
         """Restores after every batch and compares with the uninterrupted loader.
 
-        Also checks that stopping right after the last batch and iterating again yields a full new
-        pass. Returns the batch keys of the uninterrupted loader.
+        Also checks that each fully consumed epoch is followed by a full new pass. Returns the
+        batch keys of the uninterrupted loader.
         """
-        loader = build_loader()
-        keys = []
-        states = []
-        for batch in loader:
-            keys.append(batch.__key__)
-            states.append(loader.save_state_rank())
-        sample_keys = sorted(key for batch_keys in keys for key in batch_keys)
-        for _ in range(2):
-            restarted = [batch.__key__ for _, batch in zip(keys, loader)]
-            assert sorted(key for batch_keys in restarted for key in batch_keys) == sample_keys
+        with build_loader() as loader:
+            keys = []
+            states = []
+            for batch in loader:
+                keys.append(batch.__key__)
+                states.append(loader.save_state_rank())
+            sample_keys = sorted(key for batch_keys in keys for key in batch_keys)
+            for _ in range(2):
+                restarted = [batch.__key__ for batch in loader]
+                assert sorted(key for batch_keys in restarted for key in batch_keys) == sample_keys
         for step, state in enumerate(states):
-            restored_loader = build_loader()
-            restored_loader.restore_state_rank(state)
-            restored_keys = [batch.__key__ for batch in restored_loader]
+            with build_loader().with_restored_state_rank(state) as restored_loader:
+                restored_keys = [batch.__key__ for batch in restored_loader]
             assert restored_keys == keys[step + 1 :], (
                 f"Restored after batch {step} of {len(keys)}: got {len(restored_keys)} batches, "
                 f"expected {len(keys) - step - 1}"
@@ -2786,8 +2774,6 @@ class TestDataset(unittest.TestCase):
                     max_samples_per_sequence=None,
                     repeat=False,
                 ),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
             )
 
         keys = self._check_save_restore_every_step(build_loader)
@@ -2816,8 +2802,6 @@ class TestDataset(unittest.TestCase):
                     repeat=False,
                     task_encoder=GroupingTaskEncoder(),
                 ),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
             )
 
         keys = self._check_save_restore_every_step(build_loader)
@@ -2847,8 +2831,6 @@ class TestDataset(unittest.TestCase):
         def build_loader():
             return get_savable_loader(
                 get_val_dataset(recipe_path, batch_size=7, worker_config=no_worker_config),
-                checkpoint_every_min_n_samples=1,
-                checkpoint_every_sec=0,
             )
 
         keys = self._check_save_restore_every_step(build_loader)
@@ -2885,8 +2867,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 task_encoder=GroupingTaskEncoder(),
             ),
-            checkpoint_every_min_n_samples=1,
-            checkpoint_every_sec=0,
         )
         batches = list(zip(range(40), loader))
         print([batch.__key__ for idx, batch in batches])
@@ -2905,8 +2885,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 task_encoder=GroupingTaskEncoder(),
             ),
-            checkpoint_every_min_n_samples=1,
-            checkpoint_every_sec=0,
         )
 
         batches = list(zip(range(40), loader_r0))
@@ -2930,8 +2908,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 task_encoder=GroupingTaskEncoder(),
             ),
-            checkpoint_every_min_n_samples=1,
-            checkpoint_every_sec=0,
         )
         loader_r0.restore_state_rank(state)
 
@@ -3226,9 +3202,9 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
-                virtual_epoch_length=50,
                 task_encoder=ErrorProneTaskEncoder(),
-            )
+            ),
+            epochize=50,
         )
 
         # Iterate through the loader - errors should be handled by custom handler
@@ -3270,9 +3246,9 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config_r1,
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
-                virtual_epoch_length=50,
                 task_encoder=ErrorProneTaskEncoder(),
-            )
+            ),
+            epochize=50,
         )
 
         with self.assertRaises(ShouldRaiseException):

@@ -4,6 +4,7 @@
 """This module defines tests for recipes."""
 
 import gc
+import json
 import logging
 import random
 import sys
@@ -27,6 +28,8 @@ from megatron.energon import (
     TextSample,
     WorkerConfig,
     get_loader,
+    get_processing_dataset,
+    get_processing_datasets,
     get_savable_loader,
     get_train_dataset,
     get_val_dataset,
@@ -145,7 +148,7 @@ class GroupedSizeBlendTaskEncoder(DefaultTaskEncoder):
         return PackedTextSample.derive_from(
             samples[0],
             __key__=",".join(sample.__key__ for sample in samples),
-            __restore_key__=(),
+            __restore_key__=None,
             texts=[sample.text for sample in samples],
         )
 
@@ -404,6 +407,60 @@ class TestDataset(unittest.TestCase):
         ]
         assert len(Counter(train_order)) == 110
 
+    def test_processing_dataset_ignores_recipe_blend_weights(self):
+        worker_config = WorkerConfig(rank=0, world_size=1, num_workers=0)
+
+        dataset = get_processing_dataset(
+            self.recipe_path,
+            worker_config=worker_config,
+        )
+        texts = [sample.text for sample in get_loader(dataset)]
+
+        assert texts == [str(idx) for idx in range(55)] + [str(idx) for idx in range(100, 155)]
+
+    def test_processing_datasets_returns_each_recipe_leaf(self):
+        worker_config = WorkerConfig(rank=0, world_size=1, num_workers=0)
+
+        datasets = get_processing_datasets(
+            self.recipe_path,
+            worker_config=worker_config,
+        )
+
+        assert len(datasets) == 2
+        assert [sample.text for sample in get_loader(datasets[0][0])] == [
+            str(idx) for idx in range(55)
+        ]
+        assert [sample.text for sample in get_loader(datasets[1][0])] == [
+            str(idx) for idx in range(100, 155)
+        ]
+        assert datasets[0][1].tags["number"] == 43
+        assert datasets[1][1].tags["number"] == 44
+
+    def test_processing_dataset_logs_sample_keys(self):
+        worker_config = WorkerConfig(
+            rank=0,
+            world_size=1,
+            num_workers=0,
+            worker_log_level=3,
+            worker_debug_path=str(self.dataset_path) + "/worker_debug/{worker_id}.jsonl",
+        )
+
+        dataset = get_processing_dataset(
+            self.recipe_path,
+            worker_config=worker_config,
+        )
+        keys = [sample.__key__ for sample in get_loader(dataset)]
+
+        with (self.dataset_path / "worker_debug" / "0.jsonl").open() as rf:
+            log_entries = [json.loads(line) for line in rf]
+        logged_keys = [
+            entry["keys"]
+            for entry in log_entries
+            if entry["t"] == "yield_batch" and entry["m"] == "processing"
+        ]
+        assert len(keys) == 110
+        assert logged_keys == [[key] for key in keys]
+
     def test_deprecated_v2_aliases(self):
         from megatron.energon.recipe.recipe import Recipe
 
@@ -571,7 +628,7 @@ class TestDataset(unittest.TestCase):
                 return TextSample.derive_from(
                     samples[0],
                     __key__=",".join(s.__key__ for s in samples),
-                    __restore_key__=(),
+                    __restore_key__=None,
                     text=f"{next(iter(packing_sources))}:" + " | ".join(s.text for s in samples),
                 )
 
@@ -584,9 +641,8 @@ class TestDataset(unittest.TestCase):
             shuffle_buffer_size=8,
             max_samples_per_sequence=None,
             task_encoder=GroupIsolationEncoder(),
-            virtual_epoch_length=10,
         )
-        list(get_loader(packed_ds))
+        list(get_loader(packed_ds, epochize=10))
 
     def test_nested_recipe(self):
         torch.manual_seed(42)
@@ -704,6 +760,41 @@ class TestDataset(unittest.TestCase):
                             for idx in range(start, start + 55)
                         }
                     )
+
+    def test_blend_zero_weight_excludes_datasets(self):
+        worker_config = WorkerConfig(rank=0, world_size=1, num_workers=0)
+        ds1, ds2, ds3 = (str(self.dataset_path / name) for name in ("ds1", "ds2", "ds3"))
+
+        def loaded_datasets(blend: list[dict]) -> set[int]:
+            """Returns the indexes of the datasets which the samples of the blend come from."""
+            train_dataset = get_train_dataset(
+                {
+                    "__module__": "megatron.energon",
+                    "__class__": "Recipe",
+                    "splits": {"train": {"blend": blend}},
+                },
+                worker_config=worker_config,
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+            )
+            texts = [batch.text[0] for _, batch in zip(range(300), get_loader(train_dataset))]
+            return {int(text) // 100 for text in texts}
+
+        assert loaded_datasets(
+            [{"path": ds1}, {"weight": 0, "path": ds2}, {"weight": 2, "path": ds3}]
+        ) == {0, 2}
+        # A zero weight excludes all datasets of a nested blend.
+        assert loaded_datasets(
+            [{"path": ds1}, {"weight": 0, "blend": [{"path": ds2}, {"path": ds3}]}]
+        ) == {0}
+        # All datasets of a nested blend may have a zero weight.
+        assert loaded_datasets(
+            [{"path": ds1}, {"blend": [{"weight": 0, "path": ds2}, {"weight": 0, "path": ds3}]}]
+        ) == {0}
+
+        with self.assertRaisesRegex(ValueError, "All datasets have a zero weight"):
+            loaded_datasets([{"weight": 0, "path": ds1}, {"weight": 0, "path": ds2}])
 
     def test_traverse_recipe_recurses_nested_v2_references(self):
         """Traversed tags only reflect recipe hierarchy merges.
@@ -953,8 +1044,6 @@ class TestDataset(unittest.TestCase):
 
         train_loader = get_savable_loader(
             train_dataset,
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         data = list(enumerate(train_loader))
@@ -1014,8 +1103,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
         train_loader.restore_state_rank(state1)
         data2_restore = list(enumerate(train_loader))
@@ -1089,8 +1176,6 @@ class TestDataset(unittest.TestCase):
 
         train_loader = get_savable_loader(
             train_dataset,
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         assert len(train_loader) == 38 + 55 + 27, len(train_loader)
@@ -1127,8 +1212,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         data1 = list(zip(range(95), train_loader))
@@ -1145,8 +1228,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
         train_loader.restore_state_rank(state1)
         data2_restore = list(enumerate(train_loader))
@@ -1180,8 +1261,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         ds1_counter = 0
@@ -1207,8 +1286,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
         train_loader.restore_state_rank(state1)
         data2_restore = list(enumerate(train_loader))
@@ -1239,8 +1316,6 @@ class TestDataset(unittest.TestCase):
                 parallel_shard_iters=1,
                 max_samples_per_sequence=None,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         data = list(zip(range(200), train_loader))
@@ -1271,8 +1346,6 @@ class TestDataset(unittest.TestCase):
                 max_samples_per_sequence=None,
                 repeat=False,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=1,
         )
 
         # TODO: This should be exactly 60. There is a corresponding TODO in the repeat_dataset.py
@@ -1284,6 +1357,72 @@ class TestDataset(unittest.TestCase):
         # Should be 0.7*len(ds1)55 + 1.5*len(ds2)55 = 38 + 55 + 27 (floor rounding)
         # TODO: This should be exactly 60. There is a corresponding TODO in the repeat_dataset.py
         assert len(data) == 58, len(data)
+
+    def test_recipe_fractional_epochs_restore_at_dataset_end(self):
+        """A loader restored right after the last sample a dataset contributes to an epoch must
+        continue like the uninterrupted loader, also in the following epochs."""
+        torch.manual_seed(42)
+        worker_config = WorkerConfig(
+            rank=0,
+            world_size=1,
+            num_workers=0,
+            seed_offset=42,
+        )
+
+        fractional_epochs_recipe_path = self.dataset_path / "recipe_fractional_epochs.yaml"
+        with open(fractional_epochs_recipe_path, "w") as f:
+            f.write(
+                "\n".join(
+                    [
+                        "__module__: megatron.energon",
+                        "__class__: Recipe",
+                        "splits:",
+                        "  train:",
+                        "    blend_epochized:",
+                        "      - repetitions: 0.7",
+                        "        path: ds1",
+                        "      - repetitions: 1.5",
+                        "        path: ds2",
+                    ]
+                )
+            )
+
+        def new_loader():
+            return get_savable_loader(
+                get_train_dataset(
+                    fractional_epochs_recipe_path,
+                    worker_config=worker_config,
+                    batch_size=1,
+                    shuffle_buffer_size=None,
+                    shuffle_over_epochs_multiplier=None,
+                    parallel_shard_iters=1,
+                    max_samples_per_sequence=None,
+                ),
+            )
+
+        # Per epoch, ds1 (texts 0..54) yields 0.7 * 55 = 38 samples and ds2 (texts 100..154)
+        # yields 1.5 * 55 = 82 samples.
+        epoch_size = 38 + 82
+        for name, is_from_dataset, samples_per_epoch in (
+            ("ds1", lambda text: int(text) < 100, 38),
+            ("ds2", lambda text: int(text) >= 100, 82),
+        ):
+            with self.subTest(dataset=name):
+                loader = new_loader()
+                dataset_samples = 0
+                for sample in loader:
+                    dataset_samples += is_from_dataset(sample.text[0])
+                    if dataset_samples == samples_per_epoch:
+                        # Stop right after the last sample of the dataset in the first epoch
+                        break
+                state = loader.save_state_rank()
+                # Continue for the rest of the epoch and two more epochs
+                order = [data.text for idx, data in zip(range(3 * epoch_size), loader)]
+
+                loader = new_loader()
+                loader.restore_state_rank(state)
+                order_rest = [data.text for idx, data in zip(range(len(order)), loader)]
+                assert order == order_rest
 
     @patch.object(WatchdogDataset, "_watchdog_trigger")
     def test_watchdog_dataset(self, mock_watchdog_trigger):
@@ -1587,8 +1726,6 @@ class TestDataset(unittest.TestCase):
                     shuffle_buffer_size=None,
                     max_samples_per_sequence=None,
                 ),
-                checkpoint_every_sec=0.5,
-                checkpoint_every_min_n_samples=1,
             )
 
         # Train mode dataset
@@ -1714,10 +1851,10 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config,
                 batch_size=1,
                 parallel_shard_iters=psi,
-                virtual_epoch_length=vel,
                 shuffle_buffer_size=sbs,
                 max_samples_per_sequence=sbs,
             ),
+            epochize=vel,
         )
         state_0 = loader.save_state_rank()
         order_1 = [data.text[0] for data in loader]
@@ -1733,10 +1870,10 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config,
                 batch_size=1,
                 parallel_shard_iters=psi,
-                virtual_epoch_length=vel,
                 shuffle_buffer_size=sbs,
                 max_samples_per_sequence=sbs,
             ),
+            epochize=vel,
         )
         print("state_0:", _norng_state(state_0))
         loader.restore_state_rank(state_0)
@@ -1752,10 +1889,10 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config,
                 batch_size=1,
                 parallel_shard_iters=psi,
-                virtual_epoch_length=vel,
                 shuffle_buffer_size=sbs,
                 max_samples_per_sequence=sbs,
             ),
+            epochize=vel,
         )
         print("state_1:", _norng_state(state_1))
         loader.restore_state_rank(state_1)
@@ -1771,10 +1908,10 @@ class TestDataset(unittest.TestCase):
                 worker_config=worker_config,
                 batch_size=1,
                 parallel_shard_iters=psi,
-                virtual_epoch_length=vel,
                 shuffle_buffer_size=sbs,
                 max_samples_per_sequence=sbs,
             ),
+            epochize=vel,
         )
         print("state_2:", _norng_state(state_2))
         loader.restore_state_rank(state_2)
@@ -1910,8 +2047,6 @@ class TestDataset(unittest.TestCase):
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=0,
         )
         skip_initial = 9
 
@@ -1928,8 +2063,6 @@ class TestDataset(unittest.TestCase):
                     shuffle_buffer_size=None,
                     max_samples_per_sequence=None,
                 ),
-                checkpoint_every_sec=0,
-                checkpoint_every_min_n_samples=0,
             )
             rst_loader.restore_state_rank(previous_cp)
             for i, rst_sample in zip(range(1), rst_loader):
@@ -1962,8 +2095,6 @@ class TestDataset(unittest.TestCase):
                 shuffle_buffer_size=None,
                 max_samples_per_sequence=None,
             ),
-            checkpoint_every_sec=0,
-            checkpoint_every_min_n_samples=0,
         )
         second_loader.restore_state_rank(state_initial)
 
@@ -2016,8 +2147,6 @@ class TestDataset(unittest.TestCase):
                         shuffle_buffer_size=None,
                         max_samples_per_sequence=None,
                     ),
-                    checkpoint_every_sec=0,
-                    checkpoint_every_min_n_samples=0,
                 )
                 ref_loader.restore_state_rank(state_offset)
 
@@ -2469,8 +2598,6 @@ class TestDataset(unittest.TestCase):
                     max_samples_per_sequence=None,
                     task_encoder=SizeBlendTaskEncoder(),
                 ),
-                checkpoint_every_sec=0,
-                checkpoint_every_min_n_samples=1,
             )
 
         loader = new_loader()
@@ -2528,8 +2655,6 @@ class TestDataset(unittest.TestCase):
                     max_samples_per_sequence=None,
                     task_encoder=GroupedSizeBlendTaskEncoder(),
                 ),
-                checkpoint_every_sec=0,
-                checkpoint_every_min_n_samples=1,
             )
 
         # The dataset blends use the sample metric, the group blend uses the encoded metric. Both
@@ -2623,8 +2748,8 @@ class TestDataset(unittest.TestCase):
                     batch_size=1,
                     shuffle_buffer_size=10,
                     max_samples_per_sequence=None,
-                    virtual_epoch_length=10,
-                )
+                ),
+                epochize=10,
             )
 
             data = list(enumerate(train_dataset))

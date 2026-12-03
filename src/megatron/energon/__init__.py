@@ -33,6 +33,8 @@ from megatron.energon.cache import (
     PrimaryFileStore,
     SystemFileStore,
 )
+from megatron.energon.dataloader import DataLoader
+from megatron.energon.dataloader import DataLoader as SavableDataLoader
 from megatron.energon.edataclass import edataclass
 from megatron.energon.errors import SkipSample, log_exception, reraise_exception
 from megatron.energon.flavors import (
@@ -78,6 +80,7 @@ from megatron.energon.flavors import (
     VQASample,
     VQAWebdataset,
 )
+from megatron.energon.flavors.base_dataset import RestoreKey
 from megatron.energon.flavors.common.filter_index import (
     FilterIndexWriter,
     FilterView,
@@ -97,7 +100,6 @@ from megatron.energon.recipe import (
     register_aux_filestore_protocol,
     traverse_recipe,
 )
-from megatron.energon.savable_loader import SavableDataLoader
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.task_encoder import (
     AugmentTaskEncoder,
@@ -112,10 +114,13 @@ from megatron.energon.task_encoder import (
     batch_stack,
     cooker,
     generic_batch,
+    get_processing_dataset,
+    get_processing_datasets,
     get_train_dataset,
     get_val_dataset,
     get_val_datasets,
     sample_size_metric,
+    skip_safe,
     stateless,
 )
 from megatron.energon.worker import WorkerConfig
@@ -123,12 +128,10 @@ from megatron.energon.wrappers import (
     BatchDataset,
     BlendDataset,
     ConcatDataset,
-    EpochizeDataset,
     FilterDataset,
     GcDataset,
     GroupBatchDataset,
     IterMapDataset,
-    LimitDataset,
     LogSampleDataset,
     MapDataset,
     MixBatchDataset,
@@ -186,7 +189,6 @@ __all__ = [
     "DefaultTaskEncoder",
     "DirectLazy",
     "edataclass",
-    "EpochizeDataset",
     "FileCacheLazy",
     "FileStore",
     "FileStoreCachePool",
@@ -198,6 +200,8 @@ __all__ = [
     "generic_batch",
     "generic_concat",
     "get_loader",
+    "get_processing_dataset",
+    "get_processing_datasets",
     "get_savable_loader",
     "get_train_dataset",
     "get_val_dataset",
@@ -212,7 +216,6 @@ __all__ = [
     "InterleavedWebdataset",
     "IterMapDataset",
     "Lazy",
-    "LimitDataset",
     "load_dataset",
     "log_exception",
     "LogSampleDataset",
@@ -241,7 +244,9 @@ __all__ = [
     "Sample",
     "SampleDecoder",
     "sample_size_metric",
+    "DataLoader",
     "SavableDataLoader",
+    "RestoreKey",
     "SavableDataset",
     "traverse_metadataset",
     "traverse_recipe",
@@ -253,6 +258,7 @@ __all__ = [
     "StandardWebdatasetFactory",
     "StreamingPackingDataset",
     "stateless",
+    "skip_safe",
     "SystemFileStore",
     "TaskEncoder",
     "TextSample",
