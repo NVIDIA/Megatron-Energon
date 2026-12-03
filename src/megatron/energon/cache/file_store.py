@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import re
+from functools import partial
 from typing import Any, Optional, Union
 
 from megatron.energon.cache.base import FileStore, FileStoreDecoder, FileStoreWrapper
-from megatron.energon.epathlib import EPath
+from megatron.energon.epathlib import EPath, EPathReader
 from megatron.energon.flavors.common.manifest.paths import INDEX_SQLITE_FILENAME, MAIN_FOLDER_NAME
 from megatron.energon.flavors.common.sqlite import ThreadLocalSqlite
 from megatron.energon.local_copy import ensure_local_copy
 from megatron.energon.media.metadata import MediaMetadataBase, deserialize_media_metadata
+from megatron.energon.reader_cache import ReaderCache
 from megatron.energon.source_info import SourceInfo, add_source_info
 from megatron.energon.worker_local import WorkerLocalResource
 
@@ -131,16 +133,26 @@ class SystemFileStore(WorkerLocalResource, FileStore[bytes]):
         return self._media_metadata_reader
 
 
-class ByteRangeStore(FileStore[bytes]):
-    """A FileStore that reads byte ranges from files under a root path."""
+class ByteRangeStore(WorkerLocalResource, FileStore[bytes]):
+    """Read ranges from files under a root, reusing recently opened readers.
+
+    Args:
+        root: Root directory for relative file paths.
+        max_open_files: Positive limit on readers retained per worker.
+    """
 
     root: EPath
+    _readers: ReaderCache[EPath, EPathReader]
 
     _KEY_SEPARATOR = "#bytes="
     _RE_KEY = re.compile(r"^(?P<path>.+)#bytes=(?P<offset>\d+):(?P<size>\d+)$")
 
-    def __init__(self, root: Union[EPath, str]):
+    def __init__(self, root: Union[EPath, str], *, max_open_files: int = 8):
         self.root = EPath(root)
+        self._readers = ReaderCache(max_open_files, partial(EPath.open_reader, read_window_size=0))
+
+    def close(self) -> None:
+        self._readers.close()
 
     def __getitem__(self, key: str) -> tuple[bytes, SourceInfo]:
         path, byte_offset, byte_size = self._parse_key(key)
@@ -189,9 +201,8 @@ class ByteRangeStore(FileStore[bytes]):
         assert byte_offset >= 0, f"byte_offset must be non-negative, got {byte_offset}"
         assert byte_size >= 0, f"byte_size must be non-negative, got {byte_size}"
         file_path = self._resolve_path(path)
-        with file_path.open("rb") as f:
-            f.seek(byte_offset)
-            data = f.read(byte_size)
+        with self._readers.acquire(file_path) as reader:
+            data = reader.read_at(byte_offset, byte_size)
 
         if len(data) != byte_size:
             raise IOError(

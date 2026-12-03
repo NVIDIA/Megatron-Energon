@@ -23,6 +23,7 @@ import multistorageclient as msc
 
 from megatron.energon.deprecation import warn_deprecated
 from megatron.energon.epathlib.metadata_snapshot import active_capture, active_snapshot
+from megatron.energon.epathlib.reader import DEFAULT_READ_WINDOW_SIZE, EPathReader
 
 if TYPE_CHECKING:
     from megatron.energon.epathlib.mapped_array import EPathMappedArray
@@ -192,7 +193,7 @@ class EPath:
         self,
         mode: Literal["r", "w"] = "r",
         block_size: Optional[int] = None,
-        prefetch_file: bool = False,
+        prefetch_file: bool | None = None,
     ) -> TextIO: ...
 
     @overload
@@ -200,16 +201,40 @@ class EPath:
         self,
         mode: Literal["rb", "wb"],
         block_size: Optional[int] = None,
-        prefetch_file: bool = False,
+        prefetch_file: bool | None = None,
     ) -> BinaryIO: ...
 
     def open(
         self,
         mode: Literal["r", "rb", "w", "wb"] = "r",
         block_size: Optional[int] = None,
-        prefetch_file: bool = False,
+        prefetch_file: bool | None = None,
     ) -> Union[TextIO, BinaryIO]:
+        """Open an independent file stream."""
         return self.fs.open(self._internal_str_path, mode, prefetch_file=prefetch_file)
+
+    def open_reader(
+        self,
+        *,
+        prefetch_file: bool | None = None,
+        read_window_size: int = DEFAULT_READ_WINDOW_SIZE,
+        read_window_count: int = 1,
+    ) -> EPathReader:
+        """Create an owned positional reader for binary reads.
+
+        Eligible local handles open during construction when there is descriptor
+        headroom. Otherwise the stream opens on first access or context entry.
+        Local files use aligned 128 KiB read windows by default. Set read_window_size
+        in bytes to change the size, or pass zero to disable caching. Set
+        read_window_count to the number of ranges being read in parallel.
+        Close the reader when finished.
+        """
+        return EPathReader(
+            self,
+            prefetch_file=prefetch_file,
+            read_window_size=read_window_size,
+            read_window_count=read_window_count,
+        )
 
     @contextmanager
     def open_metadata(self, *, prefetch_file: bool = False) -> Generator[BinaryIO, None, None]:

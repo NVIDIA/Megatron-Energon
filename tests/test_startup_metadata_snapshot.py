@@ -71,7 +71,10 @@ class SnapshotTest(unittest.TestCase):
                 )
                 for operation in (opened, checked, info):
                     operation.reset_mock()
-                with use_metadata_snapshot(package):
+                with (
+                    use_metadata_snapshot(package),
+                    patch.object(EPath, "open_reader", side_effect=AssertionError("index open")),
+                ):
                     query_metadata()
                 self.assertEqual(
                     (opened.call_count, checked.call_count, info.call_count), (0, 0, 0)
@@ -161,6 +164,7 @@ class SnapshotTest(unittest.TestCase):
                     expected_size = path.size()
                     self.assertEqual(read_metadata(path).decode(), source.read_text())
                     self.assertTrue(IJsonlIndexReader.is_current(samples_path))
+                    self.assertEqual(IJsonlIndexReader.count_samples(samples_path), 4)
             self.assertEqual(len(creation_log.records), 1)
             message = creation_log.records[0].getMessage()
             self.assertIn(str(package), message)

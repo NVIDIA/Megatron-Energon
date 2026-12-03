@@ -220,6 +220,30 @@ class TestParquetReaderIterSlice(unittest.TestCase):
         assert [sample["id"] for sample in samples] == list(range(17))
         assert decoded.rows == 17
 
+    def test_interleaved_slices_reuse_file_and_survive_cache_pressure(self):
+        reader = IParquetReader(
+            EPath(self.root), self.layout, ["id"], parquet_file_cache_size=1, stream_batch_rows=1
+        )
+        with mock.patch.object(
+            reader, "_open_parquet_file", wraps=reader._open_parquet_file
+        ) as opened:
+            first = reader.iter_slice(0, 4)
+            second = reader.iter_slice(4, 9)
+            other = reader.iter_slice(10, 13)
+            try:
+                assert next(first)["id"] == 0
+                assert next(second)["id"] == 4
+                assert next(other)["id"] == 10
+                assert [row["id"] for row in second] == [5, 6, 7, 8]
+                assert [row["id"] for row in first] == [1, 2, 3]
+                assert [row["id"] for row in other] == [11, 12]
+                assert [call.args for call in opened.call_args_list] == [(0,), (1,)]
+            finally:
+                first.close()
+                second.close()
+                other.close()
+                reader.close()
+
     def test_iter_slice_yields_none_for_filtered_samples(self):
         reader = IParquetReader(
             EPath(self.root),
