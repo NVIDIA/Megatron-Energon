@@ -1079,6 +1079,39 @@ class TestDataset(unittest.TestCase):
                     assert first.result(timeout=5) == b"bc"
                     assert active[0].closed
 
+    def test_byte_range_cache_open_does_not_block_other_files(self):
+        root = EPath(self.dataset_path)
+        (root / "slow.bin").write_bytes(b"abc")
+        (root / "cached.bin").write_bytes(b"xyz")
+        store = ByteRangeStore(root)
+        self.addCleanup(store.close)
+        self.assertEqual(store.read_range("cached.bin", 0, 1), b"x")
+        opening, resume = Event(), Event()
+        original_open = root.fs.open
+
+        def open_file(path, *args, **kwargs):
+            if path.endswith("/slow.bin"):
+                opening.set()
+                if not resume.wait(10):
+                    raise TimeoutError("Timed out waiting to open slow.bin")
+            return original_open(path, *args, **kwargs)
+
+        with (
+            patch.object(root.fs, "open", side_effect=open_file) as opened,
+            ThreadPoolExecutor(3) as threads,
+        ):
+            first = threads.submit(store.read_range, "slow.bin", 0, 1)
+            try:
+                self.assertTrue(opening.wait(5))
+                second = threads.submit(store.read_range, "slow.bin", 1, 1)
+                cached = threads.submit(store.read_range, "cached.bin", 1, 1)
+                self.assertEqual(cached.result(5), b"y")
+            finally:
+                resume.set()
+            self.assertEqual(first.result(5), b"a")
+            self.assertEqual(second.result(5), b"b")
+            opened.assert_called_once()
+
     def test_aux_byterange_reference(self):
         blob_path = self.dataset_path / "byte_blobs"
         blob_path.mkdir()

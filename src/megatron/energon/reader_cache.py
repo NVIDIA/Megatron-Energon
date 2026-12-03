@@ -3,6 +3,7 @@
 
 import os
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
@@ -25,15 +26,15 @@ class _Entry(Generic[R]):
     #: One reference for the cache and one per active lease.
     references: int = 1
 
-    def release(self) -> None:
+    def release(self) -> R | None:
         self.references -= 1
-        if not self.references:
-            self.reader.close()
+        return self.reader if not self.references else None
 
 
 @dataclass
 class _CacheState(Generic[K, R]):
     entries: OrderedDict[K, _Entry[R]] = field(default_factory=OrderedDict)
+    opening: dict[K, Future[None]] = field(default_factory=dict)
     lock: Lock = field(default_factory=Lock)
     pid: int = field(default_factory=os.getpid)
 
@@ -79,38 +80,91 @@ class ReaderCache(WorkerLocalFields, Generic[K, R]):
 
     def __getitem__(self, key: K) -> R:
         """Return the cached reader, opening it on a miss."""
-        state = self._current_state()
-        with state.lock:
-            return self._get_entry(state.entries, key).reader
+        return self._get_entry(self._current_state(), key, lease=False).reader
 
-    def _get_entry(self, entries: OrderedDict[K, _Entry[R]], key: K) -> _Entry[R]:
-        if key in entries:
-            entries.move_to_end(key)
-        else:
-            if len(entries) >= self._capacity:
-                _, oldest = entries.popitem(last=False)
-                oldest.release()
-            entries[key] = _Entry(self._opener(key))
-        return entries[key]
+    def _get_entry(self, state: _CacheState[K, R], key: K, *, lease: bool) -> _Entry[R]:
+        while True:
+            with state.lock:
+                entry = state.entries.get(key)
+                if entry is not None:
+                    state.entries.move_to_end(key)
+                    entry.references += lease
+                    return entry
+                pending = state.opening.get(key)
+                if pending is None:
+                    pending = state.opening[key] = Future()
+                    open_here = True
+                else:
+                    open_here = False
+            if open_here:
+                entry = self._open_entry(state, key, pending, lease=lease)
+                if entry is not None:
+                    return entry
+            else:
+                pending.result()
+
+    def _open_entry(
+        self, state: _CacheState[K, R], key: K, pending: Future[None], *, lease: bool
+    ) -> _Entry[R] | None:
+        try:
+            reader = self._opener(key)
+        except BaseException as exc:
+            with state.lock:
+                if state.opening.get(key) is pending:
+                    del state.opening[key]
+            pending.set_exception(exc)
+            raise
+
+        retire = None
+        with state.lock:
+            if state.opening.get(key) is pending:
+                del state.opening[key]
+                if len(state.entries) >= self._capacity:
+                    _, oldest = state.entries.popitem(last=False)
+                    retire = oldest.release()
+                entry = state.entries[key] = _Entry(reader, references=1 + lease)
+            elif lease:
+                # The cache was closed while this read acquired its handle.
+                entry = _Entry(reader)
+            else:
+                entry = None
+                retire = reader
+        pending.set_result(None)
+        if retire is not None:
+            try:
+                retire.close()
+            except BaseException:
+                if lease and entry is not None:
+                    self._release_entry(state, entry)
+                raise
+        return entry
+
+    @staticmethod
+    def _release_entry(state: _CacheState[K, R], entry: _Entry[R]) -> None:
+        with state.lock:
+            reader = entry.release()
+        if reader is not None:
+            reader.close()
 
     @contextmanager
     def acquire(self, key: K) -> Iterator[R]:
         """Keep a reader open until the context exits."""
         state = self._current_state()
-        with state.lock:
-            entry = self._get_entry(state.entries, key)
-            entry.references += 1
+        entry = self._get_entry(state, key, lease=True)
         try:
             yield entry.reader
         finally:
             if state.pid == os.getpid():
-                with state.lock:
-                    entry.release()
+                self._release_entry(state, entry)
 
     def close(self) -> None:
         """Drop cache references. Active leases close when they exit."""
         state = self._current_state()
-        with state.lock, ExitStack() as stack:
-            for entry in state.entries.values():
-                stack.callback(entry.release)
-            state.entries.clear()
+        with ExitStack() as stack:
+            with state.lock:
+                for entry in state.entries.values():
+                    reader = entry.release()
+                    if reader is not None:
+                        stack.callback(reader.close)
+                state.entries.clear()
+                state.opening.clear()
