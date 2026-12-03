@@ -196,7 +196,7 @@ class TestJsonlDataset(unittest.TestCase):
         assert len(Counter(train_order1)) == 55
         assert all(v == 10 for v in Counter(train_order1).values())
 
-        # Cooker part filter skips loading the json part
+        # The cooker part filter omits the json part from the returned sample.
         filtered_loader = get_loader(
             get_train_dataset(
                 self.dataset_path / "ds1.jsonl",

@@ -100,15 +100,13 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
                 ),
             ),
         )
+        assert sample_pointer.byte_size > 0, (
+            "Size must contain at least the line terminator and a json object"
+        )
+        json_data = self.ijsonl_file.read_at(sample_pointer.byte_offset, sample_pointer.byte_size)
+        if not json_data:
+            return None
         if self.part_filter is None or self.part_filter("json"):
-            assert sample_pointer.byte_size > 0, (
-                "Size must contain at least the line terminator and a json object"
-            )
-            json_data = self.ijsonl_file.read_at(
-                sample_pointer.byte_offset, sample_pointer.byte_size
-            )
-            if not json_data:
-                return None
             sample["json"] = json_data
         return sample
 

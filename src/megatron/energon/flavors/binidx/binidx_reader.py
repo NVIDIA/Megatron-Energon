@@ -222,8 +222,9 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
             file_names=(f"{key}.tokens",),
         )
 
+        token_bytes = self._read_tokens(idx)
         if full_entry_name:
-            return self._read_tokens(idx), source_info
+            return token_bytes, source_info
 
         sample = FilteredSample(
             __key__=key,
@@ -232,7 +233,7 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
             __sources__=(source_info,),
         )
         if self.part_filter is None or self.part_filter("tokens"):
-            sample["tokens"] = self._read_tokens(idx)
+            sample["tokens"] = token_bytes
         return sample
 
     def _read_tokens(self, idx: int) -> bytes:
