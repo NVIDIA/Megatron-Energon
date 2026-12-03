@@ -38,6 +38,7 @@ from megatron.energon.flavors import Sample
 from megatron.energon.flavors.binidx.binidx_reader import BinIdxReader, IdxReader, MMapIdxReader
 from megatron.energon.recipe.recipe import Recipe
 from megatron.energon.tools.prepare import command as prepare_command
+from megatron.energon.worker_local import thread_worker_scope
 from tests.epath_s3_emulator import setup_s3_emulator
 
 # Speed up tests significantly by reducing the torch status check interval for broken worker shutdown
@@ -142,8 +143,8 @@ class TestBinIdxDataset(unittest.TestCase):
 
     def test_train_loader_with_workers_close_and_part_filter(self):
         """Full train epochs read the right tokens per sample with and without workers, the
-        dataset stays usable after a loader is closed, and filtering out ``tokens`` skips the
-        .bin file."""
+        dataset stays usable after a loader is closed, and the part filter omits tokens
+        from the returned samples."""
         num_docs, doc_len = 64, 1024
         bin_path = self.create_binidx_dataset(
             self.dataset_path / "train_loop", num_docs=num_docs, doc_len=doc_len
@@ -183,8 +184,8 @@ class TestBinIdxDataset(unittest.TestCase):
                     )
 
                 dataset = get_dataset(BinIdxStatsEncoder())
-                # The .bin must not be opened before forking, workers would share its offset
-                self.assertFalse(bin_file_open())
+                # Positional reads let forked workers inherit the open .bin handle.
+                self.assertEqual(bin_file_open(), hasattr(os, "pread") or hasattr(os, "preadv"))
 
                 # Closing one loader does not break another loader of the same dataset
                 loader = get_loader(dataset)
@@ -196,11 +197,47 @@ class TestBinIdxDataset(unittest.TestCase):
                 self.assertFalse(bin_file_open())
 
                 keys = []
-                for batch in get_loader(get_dataset(BinIdxKeyEncoder())):
-                    self.assertFalse(any(batch.has_tokens))
-                    self.assertFalse(bin_file_open())
-                    keys.extend(int(key) for key in batch.__key__)
+                with get_loader(get_dataset(BinIdxKeyEncoder())) as filtered_loader:
+                    for batch in filtered_loader:
+                        self.assertFalse(any(batch.has_tokens))
+                        self.assertTrue(bin_file_open())
+                        keys.extend(int(key) for key in batch.__key__)
+                self.assertFalse(bin_file_open())
                 self.assertEqual(sorted(keys), list(range(num_docs)))
+
+    @unittest.skipUnless(
+        hasattr(os, "fork") and (hasattr(os, "pread") or hasattr(os, "preadv")),
+        "requires fork and positional reads",
+    )
+    def test_forked_loader_inherits_binidx_payload_and_index(self):
+        bin_path = self.create_binidx_dataset(self.dataset_path / "forked", num_docs=6, doc_len=3)
+        parent_pid = os.getpid()
+        open_stream = EPathReader._open_stream
+        opened = []
+
+        def open_in_parent(reader):
+            self.assertEqual(os.getpid(), parent_pid, "worker reopened a BinIdx file")
+            stream = open_stream(reader)
+            opened.append((reader._path, stream))
+            return stream
+
+        with patch.object(EPathReader, "_open_stream", open_in_parent):
+            dataset = get_train_dataset(
+                bin_path,
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=2),
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=2,
+                task_encoder=BinIdxStatsEncoder(),
+                repeat=False,
+            )
+            self.assertCountEqual(
+                [path for path, _ in opened], [EPath(bin_path), EPath(bin_path.with_suffix(".idx"))]
+            )
+            with get_loader(dataset) as loader:
+                self.assertEqual(sorted(int(batch.doc_idx[0]) for batch in loader), list(range(6)))
+                self.assertTrue(all(not stream.closed for _, stream in opened))
+            self.assertTrue(all(stream.closed for _, stream in opened))
 
     def test_prepare_cli_skips_binidx(self):
         bin_path = self.create_binidx_dataset(self.dataset_path, num_docs=2, doc_len=3)
@@ -268,7 +305,7 @@ class TestBinIdxDataset(unittest.TestCase):
             finally:
                 reader.close()
 
-    def test_reader_caches_size_without_eager_file_access(self):
+    def test_reader_caches_size_and_reopens_data_after_close(self):
         bin_path = self.create_binidx_dataset(
             self.dataset_path / "lazy_size", num_docs=2, doc_len=3
         )
@@ -294,12 +331,16 @@ class TestBinIdxDataset(unittest.TestCase):
                 ):
                     reader = BinIdxReader(EPath(bin_path))
                     self.addCleanup(reader.close)
-                    self.assertEqual(streams, [])
+                    paths_at_construction = (
+                        [str(bin_path)] if hasattr(os, "pread") or hasattr(os, "preadv") else []
+                    )
+                    paths_at_construction.append(str(bin_path.with_suffix(".idx")))
+                    self.assertEqual([path for path, _ in streams], paths_at_construction)
                     sizes.assert_not_called()
                     if size_first:
                         self.assertEqual(reader.get_total_size(), expected_size)
                         self.assertEqual(reader.get_total_size(), expected_size)
-                        self.assertEqual(streams, [], "Sizing opened the data or index file")
+                        self.assertEqual([path for path, _ in streams], paths_at_construction)
 
                     for key, expected in (("1.tokens", [4, 5, 6]), ("0.tokens", [1, 2, 3])):
                         token_bytes, _ = reader[key]
@@ -318,15 +359,24 @@ class TestBinIdxDataset(unittest.TestCase):
         bin_path = EPath(
             self.create_binidx_dataset(self.dataset_path / "shared", num_docs=2, doc_len=3)
         )
-        first, second = BinIdxReader(bin_path), BinIdxReader(bin_path)
-        self.addCleanup(first.close)
-        self.addCleanup(second.close)
         with patch.object(bin_path.fs, "open", wraps=bin_path.fs.open) as opened:
+            first, second = BinIdxReader(bin_path), BinIdxReader(bin_path)
+            self.addCleanup(first.close)
+            self.addCleanup(second.close)
             self.assertEqual(first["0.tokens"][0], second["0.tokens"][0])
             self.assertIsNot(first._bin_file._stream, second._bin_file._stream)
+            payload = first._bin_file
+            for key, expected in (("0.tokens", [1, 2, 3]), ("1.tokens", [4, 5, 6])):
+                with thread_worker_scope():
+                    self.assertIs(first._bin_file, payload)
+                    self.assertEqual(
+                        np.frombuffer(first[key][0], dtype=np.int32).tolist(), expected
+                    )
+                    first.worker_close()
+            self.assertFalse(payload._stream.closed)
             paths = [call.args[0] for call in opened.call_args_list]
             self.assertEqual(paths.count(str(bin_path)), 2)
-            self.assertEqual(paths.count(str(bin_path.with_suffix(".idx"))), 2)
+            self.assertEqual(paths.count(str(bin_path.with_suffix(".idx"))), 4)
             first.close()
             self.assertEqual(
                 np.frombuffer(second["1.tokens"][0], dtype=np.int32).tolist(), [4, 5, 6]
@@ -357,6 +407,7 @@ class TestBinIdxDataset(unittest.TestCase):
             with self.subTest(use_mmap=use_mmap):
                 reader = BinIdxReader(EPath(bin_path))
                 if not use_mmap:
+                    reader.worker_close()
                     reader._lazy_idx_reader = IdxReader(EPath(bin_path.with_suffix(".idx")))
                 try:
                     self.assertEqual(
