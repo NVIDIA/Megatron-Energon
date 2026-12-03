@@ -10,6 +10,7 @@ Recreate the snapshot whenever the recipe or dataset metadata changes.
 import base64
 import contextlib
 import contextvars
+import errno
 import hashlib
 import io
 import json
@@ -25,7 +26,7 @@ _MAX_CONTENT_BYTES = 64 * 1024 * 1024
 
 @dataclass(frozen=True)
 class MetadataSnapshot:
-    contents: dict[str, bytes]
+    contents: dict[str, bytes | None]
     file_checks: dict[str, bool]
     sizes: dict[str, int]
     jsonl_sizes: dict[str, int]
@@ -39,7 +40,7 @@ class MetadataSnapshot:
         document = json.loads(payload)
         return cls(
             contents={
-                key: base64.b64decode(value, validate=True)
+                key: None if value is None else base64.b64decode(value, validate=True)
                 for key, value in document["contents"].items()
             },
             file_checks=document["file_checks"],
@@ -51,7 +52,8 @@ class MetadataSnapshot:
         """Atomically publish the package and log its path and SHA256 at INFO level."""
         document = {
             "contents": {
-                key: base64.b64encode(value).decode("ascii") for key, value in self.contents.items()
+                key: None if value is None else base64.b64encode(value).decode("ascii")
+                for key, value in self.contents.items()
             },
             "file_checks": self.file_checks,
             "sizes": self.sizes,
@@ -73,7 +75,10 @@ class MetadataSnapshot:
         """Return an independent stream; binary data and cursor state aren't shared."""
         if mode not in ("r", "rb") or path not in self.contents:
             return None
-        stream = io.BytesIO(self.contents[path])
+        payload = self.contents[path]
+        if payload is None:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+        stream = io.BytesIO(payload)
         return stream if mode == "rb" else io.TextIOWrapper(stream)
 
 
@@ -86,13 +91,18 @@ class _MetadataCapture:
 
     def record_contents(self, path: str, stream: BinaryIO) -> None:
         """Read an opened metadata file, bounding the total stored contents."""
-        previous_size = len(self.snapshot.contents.get(path, b""))
+        previous_size = len(self.snapshot.contents.get(path) or b"")
         remaining = _MAX_CONTENT_BYTES - self.captured_bytes + previous_size
         payload = stream.read(remaining + 1)
         if len(payload) > remaining:
             raise ValueError("Metadata capture exceeded 64 MiB; narrow the construction scope")
         self.snapshot.contents[path] = payload
         self.captured_bytes += len(payload) - previous_size
+
+    def record_missing(self, path: str) -> None:
+        """Record a metadata open that failed because the file was missing."""
+        self.captured_bytes -= len(self.snapshot.contents.get(path) or b"")
+        self.snapshot.contents[path] = None
 
 
 _ACTIVE_SNAPSHOT: contextvars.ContextVar[MetadataSnapshot | _MetadataCapture | None] = (

@@ -15,6 +15,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 from typing import Iterable
+from unittest.mock import patch
 
 import torch
 import webdataset as wds
@@ -35,6 +36,7 @@ from megatron.energon import (
     stateless,
 )
 from megatron.energon.epathlib import EPath
+from megatron.energon.epathlib.metadata_snapshot import use_metadata_snapshot
 from megatron.energon.flavors.common.manifest.types import ManifestSplits as WebdatasetSplits
 from megatron.energon.flavors.dataset_type import EnergonDatasetType, get_dataset_type
 from megatron.energon.tools.prepare import command as prepare_command
@@ -400,6 +402,42 @@ class TestJsonlDataset(unittest.TestCase):
         assert sorted(text for batch in samples for text in batch.text) == [
             str(i) for i in range(7)
         ]
+
+    def test_snapshot_replays_missing_yaml_split_without_storage_io(self):
+        shard_dir = self.dataset_path / "jsonl_snapshot"
+        shard_dir.mkdir()
+        self.create_text_test_dataset(shard_dir / "shard.jsonl", range(3), range(3), prepare=False)
+        self.prepare_jsonl_shard_dir(shard_dir)
+        meta_dir = shard_dir / ".nv-meta"
+        (meta_dir / "split.yaml").unlink()
+        (meta_dir / "split.json").write_text(
+            json.dumps({"split_parts": {"train": ["shard.jsonl"]}, "exclude": []}),
+            encoding="utf-8",
+        )
+        snapshot = self.dataset_path / "metadata.json"
+
+        def build_dataset():
+            return get_train_dataset(
+                shard_dir,
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=0),
+                batch_size=None,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+                task_encoder=SimpleCookingTaskEncoder(),
+                repeat=False,
+            )
+
+        with use_metadata_snapshot(snapshot, create=True):
+            original = build_dataset()
+        with (
+            use_metadata_snapshot(snapshot),
+            patch.object(type(EPath(shard_dir).fs), "open", side_effect=AssertionError("open")),
+        ):
+            replayed = build_dataset()
+
+        expected = [(sample.idx, sample.text) for sample in get_loader(original)]
+        self.assertEqual(len(expected), 3)
+        self.assertEqual([(sample.idx, sample.text) for sample in get_loader(replayed)], expected)
 
     def test_prepared_jsonl_shard_directory_multirank(self):
         shard_dir = self.dataset_path / "jsonl_shards_multirank"

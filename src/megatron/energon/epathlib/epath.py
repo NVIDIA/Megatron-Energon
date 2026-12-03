@@ -216,9 +216,15 @@ class EPath:
             and mode in ("r", "rb")
             and self.internal_path.suffix in (".yaml", ".yml", ".json")
         ):
-            with self.fs.open(self._internal_str_path, "rb", prefetch_file=prefetch_file) as stream:
-                capture.record_contents(str(self), stream)
-            return capture.snapshot.open(str(self), mode)
+            path = str(self)
+            try:
+                stream = self.fs.open(self._internal_str_path, "rb", prefetch_file=prefetch_file)
+            except FileNotFoundError:
+                capture.record_missing(path)
+                raise
+            with stream as opened:
+                capture.record_contents(path, opened)
+            return capture.snapshot.open(path, mode)
         return self.fs.open(self._internal_str_path, mode, prefetch_file=prefetch_file)
 
     def map(

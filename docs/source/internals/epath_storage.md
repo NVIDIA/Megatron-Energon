@@ -47,7 +47,8 @@ For snapshot creation, reuse, and lifecycle requirements, see
 
 The JSON package contains four maps: `contents`, `file_checks`, `sizes`, and
 `jsonl_sizes`. Their keys are logical EPath strings. `contents` stores file bytes
-encoded as Base64, `file_checks` stores file-existence results, `sizes` stores
+encoded as Base64 or `null` for metadata opens that raised `FileNotFoundError`.
+`file_checks` stores `is_file()` results, including `false`. `sizes` stores
 file sizes in bytes, and `jsonl_sizes` stores terminal byte offsets from JSONL
 indexes.
 
