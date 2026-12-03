@@ -114,7 +114,9 @@ class EPathReadMappedArray(_BaseEPathMappedArray):
 
             assert self._file is not None
             result = np.empty(span_count, dtype=self.dtype)
-            size = self._file.readinto_at(result, self.offset + low_index * self.dtype.itemsize)
+            size = self._file.readinto_at(
+                result.view(np.uint8), self.offset + low_index * self.dtype.itemsize
+            )
             assert size == result.nbytes, (
                 f"Short read from {self.path}: expected {span_count * self.dtype.itemsize} bytes, "
                 f"got {size}"
@@ -127,7 +129,9 @@ class EPathReadMappedArray(_BaseEPathMappedArray):
         assert 0 <= index < len(self), f"Index {index} out of range [0, {len(self)})"
         assert self._file is not None
         result = np.empty(1, dtype=self.dtype)
-        size = self._file.readinto_at(result, self.offset + index * self.dtype.itemsize)
+        size = self._file.readinto_at(
+            result.view(np.uint8), self.offset + index * self.dtype.itemsize
+        )
         assert size == self.dtype.itemsize, (
             f"Short read from {self.path}: expected {self.dtype.itemsize} bytes, got {size}"
         )

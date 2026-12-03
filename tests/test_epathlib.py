@@ -1330,6 +1330,18 @@ class TestEPathMappedArray(unittest.TestCase):
                         self.assertEqual(reader.read_at(0, len(data)), data)
                 opened.assert_called_once()
 
+    def test_positional_mapping_reads_datetime_and_timedelta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = EPath(Path(tmp) / "values.idx")
+            for dtype in ("datetime64[D]", "timedelta64[D]"):
+                with self.subTest(dtype=dtype):
+                    expected = np.arange(4).astype(dtype)
+                    path.write_bytes(expected.tobytes())
+                    with path.map(dtype=dtype, use_mmap=False) as values:
+                        self.assertEqual(values[1], expected[1])
+                        self.assertEqual(values[1].dtype, expected.dtype)
+                        np.testing.assert_array_equal(values[::-2], expected[::-2])
+
     def test_local_mmap_context_manager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "values.idx"
