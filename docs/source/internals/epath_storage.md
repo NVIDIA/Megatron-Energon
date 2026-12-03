@@ -45,12 +45,20 @@ For snapshot creation, reuse, and lifecycle requirements, see
 
 ### Metadata snapshot package format
 
-The JSON package contains four maps: `contents`, `file_checks`, `sizes`, and
-`jsonl_sizes`. Their keys are logical EPath strings. `contents` stores file bytes
-encoded as Base64 or `null` for metadata opens that raised `FileNotFoundError`.
+The binary snapshot stores raw file contents, followed by a JSON index and a
+fixed-size header at the end with the format version and index offset. The JSON
+index contains four maps keyed by logical EPath strings.
+`contents` stores byte offsets and lengths, or `null` for metadata opens that
+raised `FileNotFoundError`.
 `file_checks` stores `is_file()` results, including `false`. `sizes` stores
-file sizes in bytes, and `jsonl_sizes` stores terminal byte offsets from JSONL
-indexes.
+file sizes in bytes, and `jsonl_index_current` stores the result of checking
+whether the JSONL offset index is current.
+
+Construction code opts in with `EPath.open_metadata()`. On the first successful
+open of a file, capture rewinds the live stream and copies it in bounded chunks.
+Replay loads the index and opens an independent, seekable view of the requested
+byte range.
+Index readers open `.idx` files through ordinary storage reads.
 
 ## Worker and cache ownership
 

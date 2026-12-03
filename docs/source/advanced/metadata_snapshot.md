@@ -13,6 +13,9 @@ checkpoint state.
 Run creation in one process before starting training. Use a filesystem path
 that every process constructing a loader can read, and create its parent
 directory first. The snapshot is written when the context exits successfully.
+During creation, `max_file_bytes` sets the limit for each captured file (64 MiB
+by default). Exceeding it fails creation. The total captured contents are also
+limited to 64 MiB.
 
 For example, with a prepared text WebDataset:
 
@@ -20,7 +23,7 @@ For example, with a prepared text WebDataset:
 from megatron.energon import WorkerConfig, get_savable_loader, get_train_dataset
 from megatron.energon.epathlib.metadata_snapshot import use_metadata_snapshot
 
-snapshot_path = "/shared/loader-metadata.json"
+snapshot_path = "/shared/loader-metadata.snapshot"
 
 
 def build_dataset(worker_config):
@@ -50,10 +53,7 @@ with get_savable_loader(dataset) as loader:
         train_step(batch)
 ```
 
-Recreate the snapshot when the recipe or dataset metadata changes. To verify
-the snapshot file on reuse, enable INFO logging during creation and pass the
-logged digest as `sha256=expected_digest`. The digest checks the snapshot bytes
-only.
+Recreate the snapshot when the recipe or dataset metadata changes.
 
 See [the package format](../internals/epath_storage.md#metadata-snapshot-package-format)
 for details on what is captured.

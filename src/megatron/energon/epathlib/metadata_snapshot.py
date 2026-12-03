@@ -7,102 +7,185 @@ The context must end before starting workers; sample/media I/O is unaffected.
 Recreate the snapshot whenever the recipe or dataset metadata changes.
 """
 
-import base64
 import contextlib
 import contextvars
 import errno
-import hashlib
 import io
 import json
 import logging
-from dataclasses import dataclass
+import struct
+from _thread import LockType
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import BinaryIO, Iterator
 
 logger = logging.getLogger(__name__)
 
 _MAX_CONTENT_BYTES = 64 * 1024 * 1024
+_COPY_CHUNK_BYTES = 64 * 1024
+_MAGIC = b"ENRGMS02"
+_FOOTER = struct.Struct("<8sQ")
+
+
+class _SnapshotRange(io.RawIOBase):
+    """Expose one file's byte range with a cursor independent of other readers."""
+
+    def __init__(self, stream: BinaryIO, lock: LockType, offset: int, length: int) -> None:
+        super().__init__()
+        self._stream = stream
+        self._lock = lock
+        self._offset = offset
+        self._length = length
+        self._position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_CUR:
+            offset += self._position
+        elif whence == io.SEEK_END:
+            offset += self._length
+        elif whence != io.SEEK_SET:
+            raise ValueError(f"Invalid whence: {whence}")
+        if offset < 0:
+            raise ValueError("Negative seek position")
+        self._position = offset
+        return offset
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        remaining = self._length - self._position
+        if remaining <= 0 or not buffer:
+            return 0
+        with self._lock:
+            self._stream.seek(self._offset + self._position)
+            count = self._stream.readinto(memoryview(buffer)[:remaining])
+        if not count:
+            raise EOFError("Metadata snapshot was truncated")
+        self._position += count
+        return count
 
 
 @dataclass(frozen=True)
 class MetadataSnapshot:
-    contents: dict[str, bytes | None]
-    file_checks: dict[str, bool]
-    sizes: dict[str, int]
-    jsonl_sizes: dict[str, int]
+    contents: dict[str, tuple[int, int] | None] = field(default_factory=dict)
+    file_checks: dict[str, bool] = field(default_factory=dict)
+    sizes: dict[str, int] = field(default_factory=dict)
+    jsonl_index_current: dict[str, bool] = field(default_factory=dict)
+    _stream: BinaryIO | None = field(default=None, repr=False, compare=False)
+    _lock: LockType = field(default_factory=Lock, repr=False, compare=False)
 
     @classmethod
-    def load(cls, path: str | Path, *, sha256: str | None = None) -> "MetadataSnapshot":
-        """Read one package and check its digest when supplied."""
-        payload = Path(path).read_bytes()
-        if sha256 is not None and hashlib.sha256(payload).hexdigest() != sha256:
-            raise ValueError("Metadata snapshot SHA256 mismatch")
-        document = json.loads(payload)
+    def load(cls, stream: BinaryIO) -> "MetadataSnapshot":
+        """Load the end-of-file header and index. The caller owns the stream."""
+        footer_offset = stream.seek(0, io.SEEK_END) - _FOOTER.size
+        if footer_offset <= 0:
+            raise ValueError("Invalid metadata snapshot footer")
+        stream.seek(footer_offset)
+        footer = stream.read(_FOOTER.size)
+        if len(footer) != _FOOTER.size:
+            raise ValueError("Invalid metadata snapshot footer")
+        magic, index_offset = _FOOTER.unpack(footer)
+        if magic != _MAGIC or not 0 <= index_offset < footer_offset:
+            raise ValueError("Invalid metadata snapshot footer")
+        stream.seek(index_offset)
+        document = json.loads(stream.read(footer_offset - index_offset))
+        contents = {}
+        for path, entry in document["contents"].items():
+            if entry is None:
+                contents[path] = None
+                continue
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise ValueError(f"Invalid metadata snapshot range for {path}")
+            offset, length = entry
+            if (
+                type(offset) is not int
+                or type(length) is not int
+                or offset < 0
+                or length < 0
+                or offset + length > index_offset
+            ):
+                raise ValueError(f"Invalid metadata snapshot range for {path}")
+            contents[path] = (offset, length)
         return cls(
-            contents={
-                key: None if value is None else base64.b64decode(value, validate=True)
-                for key, value in document["contents"].items()
-            },
+            contents=contents,
             file_checks=document["file_checks"],
             sizes=document["sizes"],
-            jsonl_sizes=document["jsonl_sizes"],
+            jsonl_index_current=document["jsonl_index_current"],
+            _stream=stream,
         )
 
-    def save(self, path: str | Path) -> None:
-        """Atomically publish the package and log its path and SHA256 at INFO level."""
-        document = {
-            "contents": {
-                key: None if value is None else base64.b64encode(value).decode("ascii")
-                for key, value in self.contents.items()
-            },
-            "file_checks": self.file_checks,
-            "sizes": self.sizes,
-            "jsonl_sizes": self.jsonl_sizes,
-        }
-        payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
-        path = Path(path)
-        temporary = path.with_name(path.name + ".tmp")
-        try:
-            temporary.write_bytes(payload)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        logger.info(
-            "Created metadata snapshot %s; sha256=%s", path, hashlib.sha256(payload).hexdigest()
-        )
-
-    def open(self, path: str, mode: str):
-        """Return an independent stream; binary data and cursor state aren't shared."""
-        if mode not in ("r", "rb") or path not in self.contents:
+    def open(self, path: str) -> BinaryIO | None:
+        """Open a bounded stream, or return None for an unrecorded path."""
+        if path not in self.contents:
             return None
-        payload = self.contents[path]
-        if payload is None:
+        entry = self.contents[path]
+        if entry is None:
             raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
-        stream = io.BytesIO(payload)
-        return stream if mode == "rb" else io.TextIOWrapper(stream)
+        if self._stream is None:
+            raise RuntimeError("An open snapshot stream is required for replay")
+        return io.BufferedReader(_SnapshotRange(self._stream, self._lock, *entry))
 
 
 class _MetadataCapture:
-    """Collect construction metadata while ordinary storage operations run."""
+    """Append bounded chunks of construction metadata to the snapshot file."""
 
-    def __init__(self) -> None:
-        self.snapshot = MetadataSnapshot({}, {}, {}, {})
+    def __init__(self, stream: BinaryIO, max_file_bytes: int) -> None:
+        self.max_file_bytes = max_file_bytes
+        self.stream = stream
+        self.snapshot = MetadataSnapshot()
         self.captured_bytes = 0
 
     def record_contents(self, path: str, stream: BinaryIO) -> None:
-        """Read an opened metadata file, bounding the total stored contents."""
-        previous_size = len(self.snapshot.contents.get(path) or b"")
-        remaining = _MAX_CONTENT_BYTES - self.captured_bytes + previous_size
-        payload = stream.read(remaining + 1)
-        if len(payload) > remaining:
-            raise ValueError("Metadata capture exceeded 64 MiB; narrow the construction scope")
-        self.snapshot.contents[path] = payload
-        self.captured_bytes += len(payload) - previous_size
+        """Copy the first successful observation of each immutable metadata file."""
+        if self.snapshot.contents.get(path) is not None:
+            return
+        offset = self.stream.tell()
+        size = 0
+        remaining = _MAX_CONTENT_BYTES - self.captured_bytes
+        limit = min(remaining, self.max_file_bytes)
+        try:
+            stream.seek(0)
+            while chunk := stream.read(min(_COPY_CHUNK_BYTES, limit - size + 1)):
+                size += len(chunk)
+                if size > self.max_file_bytes:
+                    raise ValueError(
+                        f"Metadata file {path} exceeded max_file_bytes={self.max_file_bytes}"
+                    )
+                if size > remaining:
+                    raise ValueError(
+                        "Metadata capture exceeded 64 MiB; narrow the construction scope"
+                    )
+                self.stream.write(chunk)
+        except BaseException:
+            self.stream.seek(offset)
+            self.stream.truncate()
+            raise
+        self.snapshot.contents[path] = (offset, size)
+        self.captured_bytes += size
 
     def record_missing(self, path: str) -> None:
         """Record a metadata open that failed because the file was missing."""
-        self.captured_bytes -= len(self.snapshot.contents.get(path) or b"")
-        self.snapshot.contents[path] = None
+        self.snapshot.contents.setdefault(path, None)
+
+    def finish(self) -> None:
+        """Append the index and its footer without revisiting the payload."""
+        index_offset = self.stream.tell()
+        document = {
+            "contents": self.snapshot.contents,
+            "file_checks": self.snapshot.file_checks,
+            "sizes": self.snapshot.sizes,
+            "jsonl_index_current": self.snapshot.jsonl_index_current,
+        }
+        self.stream.write(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
+        self.stream.write(_FOOTER.pack(_MAGIC, index_offset))
 
 
 _ACTIVE_SNAPSHOT: contextvars.ContextVar[MetadataSnapshot | _MetadataCapture | None] = (
@@ -127,30 +210,43 @@ def use_metadata_snapshot(
     path: str | Path,
     *,
     create: bool = False,
-    sha256: str | None = None,
+    max_file_bytes: int = _MAX_CONTENT_BYTES,
 ) -> Iterator[MetadataSnapshot]:
     """Create or read a metadata package at a filesystem path during construction.
 
     With ``create=True``, perform ordinary storage reads and record their results,
     including repeated queries. Write ``path`` only after successful construction,
-    then log its path and SHA256 at INFO level.
+    then log its path at INFO level. The max_file_bytes argument
+    limits each captured file during creation; the combined contents are capped at 64 MiB.
     Otherwise, read the existing package at ``path``; a missing file is an error.
-    An optional ``sha256`` checks only the package being read and is ignored
-    when ``create=True``. Neither mode checks whether source metadata has changed.
+    Recreate the package when the source metadata changes.
     Only one process may create a given snapshot at a time; the caller must
     coordinate writers and wait for publication before starting readers.
     Exit before starting workers.
     """
     path = Path(path)
     if create:
-        active = _MetadataCapture()
-        snapshot = active.snapshot
+        if max_file_bytes <= 0:
+            raise ValueError("max_file_bytes must be positive")
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            with temporary.open("wb") as stream:
+                capture = _MetadataCapture(stream, max_file_bytes)
+                token = _ACTIVE_SNAPSHOT.set(capture)
+                try:
+                    yield capture.snapshot
+                    capture.finish()
+                finally:
+                    _ACTIVE_SNAPSHOT.reset(token)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        logger.info("Created metadata snapshot %s", path)
     else:
-        active = snapshot = MetadataSnapshot.load(path, sha256=sha256)
-    token = _ACTIVE_SNAPSHOT.set(active)
-    try:
-        yield snapshot
-        if create:
-            snapshot.save(path)
-    finally:
-        _ACTIVE_SNAPSHOT.reset(token)
+        with path.open("rb", buffering=0) as stream:
+            snapshot = MetadataSnapshot.load(stream)
+            token = _ACTIVE_SNAPSHOT.set(snapshot)
+            try:
+                yield snapshot
+            finally:
+                _ACTIVE_SNAPSHOT.reset(token)

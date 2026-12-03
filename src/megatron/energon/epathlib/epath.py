@@ -4,6 +4,7 @@
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path as PathlibPath
 from pathlib import PurePosixPath
 from typing import (
@@ -208,24 +209,29 @@ class EPath:
         block_size: Optional[int] = None,
         prefetch_file: bool = False,
     ) -> Union[TextIO, BinaryIO]:
-        if (snapshot := active_snapshot()) is not None:
-            if (stream := snapshot.open(str(self), mode)) is not None:
-                return stream
-        if (
-            (capture := active_capture()) is not None
-            and mode in ("r", "rb")
-            and self.internal_path.suffix in (".yaml", ".yml", ".json")
-        ):
-            path = str(self)
-            try:
-                stream = self.fs.open(self._internal_str_path, "rb", prefetch_file=prefetch_file)
-            except FileNotFoundError:
-                capture.record_missing(path)
-                raise
-            with stream as opened:
-                capture.record_contents(path, opened)
-            return capture.snapshot.open(path, mode)
         return self.fs.open(self._internal_str_path, mode, prefetch_file=prefetch_file)
+
+    @contextmanager
+    def open_metadata(self, *, prefetch_file: bool = False) -> Generator[BinaryIO, None, None]:
+        """Open a seekable binary metadata stream, using the active snapshot if available."""
+        path = str(self)
+        if (snapshot := active_snapshot()) is not None:
+            cached = snapshot.open(path)
+            if cached is not None:
+                with cached:
+                    yield cached
+                return
+        capture = active_capture()
+        try:
+            stream = self.open("rb", prefetch_file=prefetch_file)
+        except FileNotFoundError:
+            if capture is not None:
+                capture.record_missing(path)
+            raise
+        with stream as opened:
+            yield opened
+            if capture is not None:
+                capture.record_contents(path, opened)
 
     def map(
         self,

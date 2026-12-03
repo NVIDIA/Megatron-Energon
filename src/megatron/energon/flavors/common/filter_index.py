@@ -122,7 +122,7 @@ class FilterView(WorkerLocalFields):
         self.copy_index_to_local = copy_index_to_local
 
         # Check the format version before parsing fields that depend on its schema.
-        with json_path.open("r") as f:
+        with json_path.open_metadata() as f:
             metadata = json.load(f)
         if metadata.get("version") != FILTER_INDEX_VERSION:
             raise ValueError(

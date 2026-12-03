@@ -1,8 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSD-3-Clause
 
-import hashlib
-import json
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +17,11 @@ from megatron.energon.flavors.jsonl.ijsonl import IJsonlIndexReader
 from tests import test_jsonl_dataset
 
 
+def read_metadata(path: EPath) -> bytes:
+    with path.open_metadata() as stream:
+        return stream.read()
+
+
 class SnapshotTest(unittest.TestCase):
     def test_creation_performs_normal_io_and_reading_reuses_results(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -31,15 +35,24 @@ class SnapshotTest(unittest.TestCase):
                 samples, range(4), range(4)
             )
             samples_path = EPath(samples)
-            package = root / "metadata.json"
+            stale = root / "stale.jsonl"
+            test_jsonl_dataset.TestJsonlDataset.create_text_test_dataset(stale, range(1), range(1))
+            with stale.open("ab") as stream:
+                stream.write(b"\n")
+            stale_path = EPath(stale)
+            unindexed_path = EPath(root / "unindexed.jsonl")
+            package = root / "metadata.snapshot"
 
             def query_metadata():
                 for _ in range(2):
                     self.assertTrue(path.is_file())
                     self.assertFalse(missing.is_file())
                     self.assertEqual(path.size(), metadata.stat().st_size)
-                    self.assertEqual(path.read_text(), "dataset: test\n")
-                    self.assertEqual(IJsonlIndexReader.size(samples_path), samples.stat().st_size)
+                    self.assertEqual(read_metadata(path).decode(), "dataset: test\n")
+                    self.assertTrue(IJsonlIndexReader.is_current(samples_path))
+                    self.assertFalse(IJsonlIndexReader.is_current(stale_path))
+                    self.assertFalse(IJsonlIndexReader.is_current(unindexed_path))
+                    self.assertEqual(IJsonlIndexReader.count_samples(samples_path), 4)
 
             with (
                 patch.object(path.fs, "open", wraps=path.fs.open) as opened,
@@ -85,7 +98,7 @@ class SnapshotTest(unittest.TestCase):
                             task_encoder=test_jsonl_dataset.SimpleCookingTaskEncoder(),
                         )
 
-                    package = root / "metadata.json"
+                    package = root / "metadata.snapshot"
                     original = dataset()
                     with use_metadata_snapshot(package, create=True):
                         captured = dataset()
@@ -138,7 +151,7 @@ class SnapshotTest(unittest.TestCase):
             )
             samples_path = EPath(samples)
             index_path = samples_path.with_suffix(".idx", replace=False)
-            package = root / "metadata.json"
+            package = root / "metadata.snapshot"
             with self.assertLogs(
                 "megatron.energon.epathlib.metadata_snapshot", level="INFO"
             ) as creation_log:
@@ -146,16 +159,14 @@ class SnapshotTest(unittest.TestCase):
                     self.assertTrue(path.is_file())
                     self.assertFalse(missing.is_file())
                     expected_size = path.size()
-                    self.assertEqual(path.read_text(), source.read_text())
-                    self.assertEqual(IJsonlIndexReader.size(samples_path), samples.stat().st_size)
+                    self.assertEqual(read_metadata(path).decode(), source.read_text())
+                    self.assertTrue(IJsonlIndexReader.is_current(samples_path))
             self.assertEqual(len(creation_log.records), 1)
             message = creation_log.records[0].getMessage()
             self.assertIn(str(package), message)
-            digest = message.split("sha256=", 1)[1]
-            self.assertEqual(digest, hashlib.sha256(package.read_bytes()).hexdigest())
             with (
                 self.assertNoLogs("megatron.energon.epathlib.metadata_snapshot", level="INFO"),
-                use_metadata_snapshot(package, sha256=digest),
+                use_metadata_snapshot(package),
             ):
                 with (
                     patch.object(
@@ -177,45 +188,31 @@ class SnapshotTest(unittest.TestCase):
                     self.assertTrue(path.is_file())
                     self.assertFalse(missing.is_file())
                     self.assertEqual(path.size(), expected_size)
-                    with path.open("rb") as first, path.open("rb") as second:
-                        self.assertEqual(first.read(3), b"dat")
-                        self.assertEqual(second.read(), source.read_bytes())
-                    self.assertEqual(path.read_text(), source.read_text())
-                    self.assertEqual(IJsonlIndexReader.size(samples_path), samples.stat().st_size)
+                    self.assertEqual(read_metadata(path), source.read_bytes())
+                    self.assertTrue(IJsonlIndexReader.is_current(samples_path))
                     self.assertEqual(index_path.size(), (root / "samples.jsonl.idx").stat().st_size)
             source.write_text("new dataset revision\n")
-            self.assertEqual(path.read_text(), "new dataset revision\n")
+            self.assertEqual(read_metadata(path).decode(), "new dataset revision\n")
 
-    def test_optional_checks_and_missing_snapshot(self):
+    def test_invalid_or_missing_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
-            package = Path(directory) / "metadata.json"
+            package = Path(directory) / "metadata.snapshot"
             with self.assertRaises(FileNotFoundError):
                 with use_metadata_snapshot(package):
                     self.fail("Reading a missing snapshot must not create it")
-            # Creation ignores a supplied checksum, even when it is incorrect.
-            with use_metadata_snapshot(str(package), create=True, sha256="wrong"):
+            with use_metadata_snapshot(str(package), create=True):
                 pass
-            self.assertEqual(
-                set(json.loads(package.read_bytes())),
-                {"contents", "file_checks", "sizes", "jsonl_sizes"},
-            )
-            digest = hashlib.sha256(package.read_bytes()).hexdigest()
-            for path in (package, str(package)):
-                for checksum in (None, digest):
-                    with use_metadata_snapshot(path, sha256=checksum):
-                        pass
-            with self.assertRaisesRegex(ValueError, "SHA256"):
-                with use_metadata_snapshot(package, sha256="wrong"):
-                    self.fail("Checksum must be checked before construction")
-            snapshot = MetadataSnapshot.load(package, sha256=digest)
-            for create in (False, True):
-                with self.assertRaises(TypeError):
-                    with use_metadata_snapshot(snapshot, create=create):
-                        self.fail("Both modes require a path before construction starts")
-            package.write_text("not a JSON document")
-            with self.assertRaises(json.JSONDecodeError):
+            with use_metadata_snapshot(str(package)):
+                pass
+            with use_metadata_snapshot(package) as snapshot:
+                for create in (False, True):
+                    with self.assertRaises(TypeError):
+                        with use_metadata_snapshot(snapshot, create=create):
+                            self.fail("Both modes require a path before construction starts")
+            package.write_bytes(b"not a snapshot file")
+            with self.assertRaisesRegex(ValueError, "Invalid metadata snapshot footer"):
                 with use_metadata_snapshot(package):
-                    self.fail("Reading still requires valid JSON when no checksum is supplied")
+                    self.fail("Reading requires a valid snapshot footer")
 
     def test_failed_creation_preserves_snapshot_and_nested_context(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -223,14 +220,14 @@ class SnapshotTest(unittest.TestCase):
             source = root / "recipe.yaml"
             source.write_text("old revision")
             path = EPath(source)
-            package = root / "metadata.json"
+            package = root / "metadata.snapshot"
             with use_metadata_snapshot(package, create=True):
-                self.assertEqual(path.read_text(), "old revision")
+                self.assertEqual(read_metadata(path).decode(), "old revision")
                 self.assertFalse(package.exists())
             original_package = package.read_bytes()
             source.write_text("new revision")
             with use_metadata_snapshot(package):
-                for target in (package, root / "new-snapshot.json"):
+                for target in (package, root / "new.snapshot"):
                     with (
                         self.assertNoLogs(
                             "megatron.energon.epathlib.metadata_snapshot", level="INFO"
@@ -238,73 +235,139 @@ class SnapshotTest(unittest.TestCase):
                         self.assertRaisesRegex(RuntimeError, "construction failed"),
                     ):
                         with use_metadata_snapshot(target, create=True):
-                            self.assertEqual(path.read_text(), "new revision")
+                            self.assertEqual(read_metadata(path).decode(), "new revision")
                             raise RuntimeError("construction failed")
-                    self.assertEqual(path.read_text(), "old revision")
+                    self.assertEqual(read_metadata(path).decode(), "old revision")
             self.assertEqual(package.read_bytes(), original_package)
-            self.assertFalse((root / "new-snapshot.json").exists())
+            self.assertFalse((root / "new.snapshot").exists())
             with (
                 patch.object(Path, "replace", side_effect=OSError("publication failed")),
                 self.assertNoLogs("megatron.energon.epathlib.metadata_snapshot", level="INFO"),
                 self.assertRaisesRegex(OSError, "publication failed"),
             ):
                 with use_metadata_snapshot(package, create=True):
-                    path.read_text()
+                    read_metadata(path).decode()
             self.assertEqual(package.read_bytes(), original_package)
-            self.assertFalse((root / "metadata.json.tmp").exists())
+            self.assertFalse((root / "metadata.snapshot.tmp").exists())
             with (
                 self.assertNoLogs("megatron.energon.epathlib.metadata_snapshot", level="INFO"),
                 self.assertRaises(FileNotFoundError),
             ):
-                with use_metadata_snapshot(root / "missing-parent" / "metadata.json", create=True):
-                    path.read_text()
-            self.assertEqual(path.read_text(), "new revision")
-            # A supplied checksum also cannot prevent replacing an existing package.
+                with use_metadata_snapshot(
+                    root / "missing-parent" / "metadata.snapshot", create=True
+                ):
+                    read_metadata(path).decode()
+            self.assertEqual(read_metadata(path).decode(), "new revision")
             with use_metadata_snapshot(package):
-                with use_metadata_snapshot(package, create=True, sha256="wrong"):
-                    self.assertEqual(path.read_text(), "new revision")
-                self.assertEqual(path.read_text(), "old revision")
+                with use_metadata_snapshot(package, create=True):
+                    self.assertEqual(read_metadata(path).decode(), "new revision")
+                self.assertEqual(read_metadata(path).decode(), "old revision")
             with use_metadata_snapshot(package):
-                self.assertEqual(path.read_text(), "new revision")
+                self.assertEqual(read_metadata(path).decode(), "new revision")
             self.assertEqual(
-                sorted(p.name for p in root.iterdir()), ["metadata.json", "recipe.yaml"]
+                sorted(p.name for p in root.iterdir()), ["metadata.snapshot", "recipe.yaml"]
             )
 
     def test_uncaptured_reads_remain_live_and_capture_is_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            metadata = root / "recipe.yaml"
-            media = root / "image.bin"
+            metadata = root / "recipe.conf"
+            media = root / "sample.json"
+            index = root / "shard.idx"
             unseen = root / "unseen.yaml"
             metadata.write_text("first revision")
             media.write_bytes(b"first media")
+            index.write_bytes(b"first index")
             unseen.write_text("not captured")
-            package = root / "metadata.json"
+            package = root / "metadata.snapshot"
             with (
                 patch(
                     "megatron.energon.epathlib.metadata_snapshot._MAX_CONTENT_BYTES",
                     len(metadata.read_bytes()),
                 ),
-                use_metadata_snapshot(package, create=True),
+                use_metadata_snapshot(package, create=True, max_file_bytes=14),
             ):
                 # Repeated reads replace an entry; they do not consume extra package space.
-                EPath(metadata).read_text()
-                EPath(metadata).read_text()
+                read_metadata(EPath(metadata))
+                # Capture a complete file even when the caller only reads a part.
+                with EPath(metadata).open_metadata() as stream:
+                    stream.seek(6)
+                    self.assertEqual(stream.read(4), b"revi")
                 with EPath(media).open("rb") as stream:
                     self.assertEqual(stream.read(), b"first media")
+                self.assertEqual(EPath(index).read_bytes(), b"first index")
             original_package = package.read_bytes()
             media.write_bytes(b"second media")
-            with use_metadata_snapshot(package):
+            metadata.write_bytes(b"live metadata")
+            index.write_bytes(b"second index")
+            with use_metadata_snapshot(package) as snapshot:
+                self.assertEqual(set(snapshot.contents), {str(EPath(metadata))})
                 with EPath(media).open("rb") as stream:
                     self.assertEqual(stream.read(), b"second media")
-                self.assertEqual(EPath(unseen).read_text(), "not captured")
+                self.assertEqual(EPath(metadata).read_bytes(), b"live metadata")
+                with (
+                    EPath(metadata).open_metadata() as first,
+                    EPath(metadata).open_metadata() as second,
+                ):
+                    first.seek(6)
+                    self.assertEqual(first.read(4), b"revi")
+                    self.assertEqual(second.read(), b"first revision")
+                self.assertEqual(EPath(index).read_bytes(), b"second index")
+                self.assertEqual(read_metadata(EPath(unseen)), b"not captured")
                 self.assertTrue(EPath(root).is_dir())
+            self.assertEqual(package.read_bytes(), original_package)
+            with self.assertRaisesRegex(ValueError, "max_file_bytes=4"):
+                with use_metadata_snapshot(package, create=True, max_file_bytes=4):
+                    read_metadata(EPath(metadata))
             self.assertEqual(package.read_bytes(), original_package)
             with patch("megatron.energon.epathlib.metadata_snapshot._MAX_CONTENT_BYTES", 4):
                 with self.assertRaisesRegex(ValueError, "exceeded"):
                     with use_metadata_snapshot(package, create=True):
-                        EPath(metadata).read_text()
+                        read_metadata(EPath(metadata))
             self.assertEqual(package.read_bytes(), original_package)
+
+    def test_snapshot_opens_only_the_requested_payload_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = EPath(root / "first.conf")
+            second = EPath(root / "second.conf")
+            first.write_bytes(b"a" * (128 * 1024) + b"END")
+            second.write_bytes(b"next")
+            package = root / "metadata.snapshot"
+            with use_metadata_snapshot(package, create=True):
+                for path in (first, second):
+                    with path.open_metadata() as stream:
+                        self.assertTrue(stream.read(1))
+
+            with io.BytesIO(package.read_bytes()) as blob:
+                reads = []
+
+                def track_read(size=-1):
+                    reads.append((blob.tell(), size))
+                    return io.BytesIO.read(blob, size)
+
+                with patch.object(blob, "read", side_effect=track_read):
+                    snapshot = MetadataSnapshot.load(blob)
+                _, length = snapshot.contents[str(first)]
+                index_offset = max(start + size for start, size in snapshot.contents.values())
+                footer_offset = len(blob.getvalue()) - 16
+                self.assertEqual(
+                    reads, [(footer_offset, 16), (index_offset, footer_offset - index_offset)]
+                )
+                with (
+                    snapshot.open(str(first)) as left,
+                    snapshot.open(str(second)) as right,
+                    patch.object(blob, "readinto", wraps=blob.readinto) as readinto,
+                ):
+                    left.seek(-3, io.SEEK_END)
+                    self.assertEqual(left.tell(), length - 3)
+                    self.assertEqual(left.read(8), b"END")
+                    self.assertEqual(left.read(1), b"")
+                    self.assertEqual(right.read(1), b"n")
+                    self.assertEqual(right.read(), b"ext")
+                    self.assertEqual(
+                        [len(call.args[0]) for call in readinto.call_args_list], [3, 4]
+                    )
 
 
 if __name__ == "__main__":

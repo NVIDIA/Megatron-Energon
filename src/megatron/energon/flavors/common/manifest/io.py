@@ -113,10 +113,11 @@ def get_dataset_info(path: EPath) -> dict:
     yaml_info_config = path / MAIN_FOLDER_NAME / INFO_YAML_FILENAME
 
     if info_config.is_file():
-        with info_config.open("r") as rf:
-            return json.load(rf)
+        with info_config.open_metadata() as f:
+            return json.load(f)
     elif yaml_info_config.is_file():
-        return load_yaml(yaml_info_config.read_bytes())
+        with yaml_info_config.open_metadata(prefetch_file=True) as f:
+            return load_yaml(f)
     else:
         raise ValueError(f"No info config file found at {info_config} or {yaml_info_config}")
 

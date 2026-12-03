@@ -82,21 +82,20 @@ class IJsonlIndexReader:
 
     @staticmethod
     def size(jsonl_path: EPath) -> int:
-        if (snapshot := active_snapshot()) is not None and str(jsonl_path) in snapshot.jsonl_sizes:
-            return snapshot.jsonl_sizes[str(jsonl_path)]
         with IJsonlIndexReader(jsonl_path) as reader:
-            result = reader[len(reader) - 1]
-        if (capture := active_capture()) is not None:
-            capture.snapshot.jsonl_sizes[str(jsonl_path)] = result
-        return result
+            return reader[len(reader) - 1]
 
     @staticmethod
     def is_current(jsonl_path: EPath) -> bool:
+        if (snapshot := active_snapshot()) is not None:
+            if str(jsonl_path) in snapshot.jsonl_index_current:
+                return snapshot.jsonl_index_current[str(jsonl_path)]
         # Compare sizes only: copies and uploads do not preserve modification times.
         index_path = jsonl_path.with_suffix(IDX_SUFFIX, replace=False)
-        if not index_path.is_file():
-            return False
-        return jsonl_path.size() == IJsonlIndexReader.size(jsonl_path)
+        current = index_path.is_file() and jsonl_path.size() == IJsonlIndexReader.size(jsonl_path)
+        if (capture := active_capture()) is not None:
+            capture.snapshot.jsonl_index_current[str(jsonl_path)] = current
+        return current
 
 
 class IJsonlIndexWriter:

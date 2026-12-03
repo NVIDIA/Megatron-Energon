@@ -414,7 +414,7 @@ class TestJsonlDataset(unittest.TestCase):
             json.dumps({"split_parts": {"train": ["shard.jsonl"]}, "exclude": []}),
             encoding="utf-8",
         )
-        snapshot = self.dataset_path / "metadata.json"
+        snapshot = self.dataset_path / "metadata.snapshot"
 
         def build_dataset():
             return get_train_dataset(
