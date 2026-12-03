@@ -100,7 +100,7 @@ class IdxReader(IIdxReader):
 
     def __init__(self, idx_path: EPath):
         self.idx_path = idx_path
-        self._idx_file = idx_path.open_reader()
+        self._idx_file = idx_path.open_reader(read_window_size=0)
         try:
             super().__init__(BytesIO(self._idx_file.read_at(0, _INDEX_HEADER_SIZE)))
         except:
@@ -234,7 +234,7 @@ class BinIdxReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         byte_length = self._idx_reader.length(idx) * self._idx_reader.dtype_size
 
         if self._bin_file is None:
-            self._bin_file = self.bin_path.open_reader()
+            self._bin_file = self.bin_path.open_reader(read_window_size=0)
             if self._bin_size is None:
                 try:
                     self._bin_size = self._bin_file.size

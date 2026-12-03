@@ -4,6 +4,7 @@
 """Positional reads over an owned file handle."""
 
 import os
+from collections import OrderedDict
 from threading import Lock
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -12,6 +13,9 @@ from multistorageclient.file import ObjectFile, PosixFile
 
 if TYPE_CHECKING:
     from megatron.energon.epathlib.epath import EPath
+
+
+DEFAULT_READ_WINDOW_SIZE = 128 * 1024
 
 
 # Protect only the installation of child locks. Stream operations use the reader lock.
@@ -44,16 +48,31 @@ class EPathReader:
     _pid: int
     _closed: bool
     _size: int | None
+    _read_window_size: int
+    _read_window_count: int
+    _read_windows: OrderedDict[int, bytes] | None
 
     def __init__(
         self,
         path: "EPath",
         *,
         prefetch_file: bool | None = None,
+        read_window_size: int = DEFAULT_READ_WINDOW_SIZE,
+        read_window_count: int = 1,
     ):
         from megatron.energon.epathlib.epath import EPath
 
+        if read_window_size < 0:
+            raise ValueError("read_window_size must be non-negative")
+        if read_window_count < 1:
+            raise ValueError("read_window_count must be positive")
+
         self._path = EPath(path)
+        self._read_window_size = (
+            read_window_size if read_window_size and self._path.is_local() else 0
+        )
+        self._read_window_count = read_window_count
+        self._read_windows = OrderedDict() if self._read_window_size else None
         self._internal_path = self._path._internal_str_path
         self._prefetch_file = prefetch_file
         self._pid = os.getpid()
@@ -129,6 +148,8 @@ class EPathReader:
                 profile = getattr(self._path.fs, "profile", self._path.profile)
                 self._path.fs, _ = msc.resolve_storage_client(f"msc://{profile}")
                 self._size = None
+                if self._read_windows is not None:
+                    self._read_windows.clear()
             self._pid = pid
 
     def _ensure_open(self) -> BinaryIO:
@@ -149,6 +170,11 @@ class EPathReader:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def read_window_size(self) -> int:
+        """The active local read window size in bytes, or zero when disabled."""
+        return self._read_window_size
 
     @property
     def size(self) -> int:
@@ -219,6 +245,33 @@ class EPathReader:
             total += len(data)
         return b"".join(chunks)
 
+    def _get_read_window(
+        self, stream: BinaryIO, offset: int, size: int
+    ) -> tuple[int, bytes] | None:
+        windows = self._read_windows
+        if windows is None:
+            return None
+
+        window_size = self._read_window_size
+        start = offset - offset % window_size
+        if offset - start + size > window_size:
+            return None
+
+        with self._lock:
+            data = windows.get(start)
+            if data is not None:
+                windows.move_to_end(start)
+                return start, data
+
+        # Leave I/O outside the cache lock so parallel reads can proceed.
+        data = self._read_range(stream, start, window_size)
+        with self._lock:
+            windows[start] = data
+            windows.move_to_end(start)
+            if len(windows) > self._read_window_count:
+                windows.popitem(last=False)
+        return start, data
+
     def read_at(self, offset: int, size: int) -> bytes:
         """Return up to size bytes from offset, without changing a file position."""
         stream = self._ensure_open()
@@ -226,6 +279,12 @@ class EPathReader:
             raise ValueError("offset and size must be non-negative")
         if size == 0:
             return b""
+        if self._read_window_size:
+            window = self._get_read_window(stream, offset, size)
+            if window is not None:
+                start, data = window
+                relative_offset = offset - start
+                return data[relative_offset : relative_offset + size]
         return self._read_range(stream, offset, size)
 
     def readinto_at(self, buffer, offset: int) -> int:
@@ -236,6 +295,14 @@ class EPathReader:
         view = memoryview(buffer).cast("B")
         if view.readonly:
             raise TypeError("buffer must be writable")
+        if self._read_window_size and view:
+            window = self._get_read_window(stream, offset, len(view))
+            if window is not None:
+                start, data = window
+                relative_offset = offset - start
+                source = memoryview(data)[relative_offset : relative_offset + len(view)]
+                view[: len(source)] = source
+                return len(source)
         total = 0
         while total < len(view):
             size = self._readinto_once(stream, view[total:], offset + total)
@@ -247,6 +314,8 @@ class EPathReader:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if self._read_windows is not None:
+                self._read_windows.clear()
             if self._stream is not None:
                 self._stream.close()
 

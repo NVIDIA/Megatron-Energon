@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import re
+from functools import partial
 from typing import Any, Optional, Union
 
 from megatron.energon.cache.base import FileStore, FileStoreDecoder, FileStoreWrapper
@@ -148,7 +149,7 @@ class ByteRangeStore(WorkerLocalResource, FileStore[bytes]):
 
     def __init__(self, root: Union[EPath, str], *, max_open_files: int = 8):
         self.root = EPath(root)
-        self._readers = ReaderCache(max_open_files, EPath.open_reader)
+        self._readers = ReaderCache(max_open_files, partial(EPath.open_reader, read_window_size=0))
 
     def close(self) -> None:
         self._readers.close()

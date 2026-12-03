@@ -159,21 +159,24 @@ class ITarFile:
     offset: int
     closed: bool
     pax_headers: dict[str, str]
-    #: Header read-ahead is also available to small payload reads.
-    _buffer: tuple[int, bytes]
+    #: Fallback header read-ahead when the positional reader has no read windows.
+    _buffer: tuple[int, bytes] | None
 
     def __init__(self, *, reader: EPathReader):
         self.reader = reader
         self.offset = 0
         self.closed = False
         self.pax_headers = {}
-        self._buffer = (0, b"")
+        self._buffer = None if reader.read_window_size else (0, b"")
 
     def _read(self, offset: int, size: int, *, metadata: bool = False) -> bytes:
         if self.closed:
             raise ValueError("I/O operation on closed tar reader")
         if offset < 0 or size < 0:
             raise ValueError("offset and size must be non-negative")
+        if self._buffer is None:
+            return self.reader.read_at(offset, size)
+
         start, data = self._buffer
         if start <= offset and offset + size <= start + len(data):
             return data[offset - start : offset - start + size]
@@ -295,7 +298,7 @@ class ITarFile:
     def close(self):
         if not self.closed:
             self.closed = True
-            self._buffer = (0, b"")
+            self._buffer = None
             self.reader.close()
 
     def __enter__(self):

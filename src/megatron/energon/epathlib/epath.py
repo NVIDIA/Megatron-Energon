@@ -21,7 +21,7 @@ from typing import (
 import multistorageclient as msc
 
 from megatron.energon.deprecation import warn_deprecated
-from megatron.energon.epathlib.reader import EPathReader
+from megatron.energon.epathlib.reader import DEFAULT_READ_WINDOW_SIZE, EPathReader
 
 if TYPE_CHECKING:
     from megatron.energon.epathlib.mapped_array import EPathMappedArray
@@ -215,14 +215,24 @@ class EPath:
         self,
         *,
         prefetch_file: bool | None = None,
+        read_window_size: int = DEFAULT_READ_WINDOW_SIZE,
+        read_window_count: int = 1,
     ) -> EPathReader:
         """Create an owned positional reader for binary reads.
 
         Eligible local handles open during construction when there is descriptor
         headroom. Otherwise the stream opens on first access or context entry.
+        Local files use aligned 128 KiB read windows by default. Set read_window_size
+        in bytes to change the size, or pass zero to disable caching. Set
+        read_window_count to the number of ranges being read in parallel.
         Close the reader when finished.
         """
-        return EPathReader(self, prefetch_file=prefetch_file)
+        return EPathReader(
+            self,
+            prefetch_file=prefetch_file,
+            read_window_size=read_window_size,
+            read_window_count=read_window_count,
+        )
 
     def map(
         self,

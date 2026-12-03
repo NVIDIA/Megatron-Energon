@@ -252,7 +252,13 @@ class TestTarPositionalIO(unittest.TestCase):
                 )
 
         paths = [fixture[0] for fixture in fixtures]
-        reader = SampleReader(EPath(self.root), [p.name for p in paths], paths, itar_cache_size=2)
+        reader = SampleReader(
+            EPath(self.root),
+            [p.name for p in paths],
+            paths,
+            itar_cache_size=2,
+            tar_read_window_count=2,
+        )
         self.addCleanup(reader.close)
 
         def read_raw(index):
@@ -265,10 +271,14 @@ class TestTarPositionalIO(unittest.TestCase):
             )[0]
 
         with patch.object(paths[0].fs, "open", wraps=paths[0].fs.open) as opened:
-            self.assertEqual(reader[0]["txt"], b"small payload")
             first = reader.itar_files_cache[0]
-            position = first.offset
-            self.assertEqual(read_raw(0), b"small payload")
+            self.assertEqual(first.reader.read_window_size, 128 * 1024)
+            with patch.object(first.reader, "_read_range", wraps=first.reader._read_range) as fetch:
+                self.assertEqual(reader[0]["txt"], b"small payload")
+                position = first.offset
+                self.assertEqual(read_raw(0), b"small payload")
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.args[1:], (0, 128 * 1024))
             self.assertIs(reader.itar_files_cache[0], first)
             self.assertEqual(first.offset, position)
             self.assertEqual(opened.call_count, 1)

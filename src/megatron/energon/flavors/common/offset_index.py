@@ -24,7 +24,7 @@ class OffsetIndexReader:
             raise ValueError("read_ahead_windows must be non-negative")
         self._window = None
         use_read_ahead = read_ahead_windows > 0 and index_path.is_local()
-        self._reader = index_path.open_reader()
+        self._reader = index_path.open_reader(read_window_size=0)
         try:
             if use_read_ahead:
                 # Include the next offset for pairs that cross a window boundary.

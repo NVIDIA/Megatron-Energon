@@ -78,7 +78,7 @@ class _BaseEPathMappedArray:
             return
         reader = self._borrowed_reader
         if reader is None:
-            reader = self.path.open_reader()
+            reader = self.path.open_reader(read_window_size=0)
         try:
             size = reader.size
             if self._shape is None:

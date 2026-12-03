@@ -34,6 +34,13 @@ with path.open_reader() as reader:
 read. Neither operation maintains a file position. Independent calls can run concurrently, but callers
 must keep the reader open until their reads finish and coordinate writes to a shared destination buffer.
 
+Local readers default to a 128 KiB read window. Pass `read_window_size` in bytes to change the size,
+or set it to zero for sparse reads or callers that already buffer. Set `read_window_count` to the
+number of independently advancing ranges sharing the reader. It defaults to one. The reader evicts
+the least recently used window when the cache fills. Reads that cross a window boundary use the
+underlying stream directly. Cached reads of indexed WebDataset Tar shards take their window count
+from the dataset's parallel shard iterators.
+
 The reader opens eligible local handles during construction when there is descriptor headroom.
 Otherwise it opens on first read, size request, or context entry. Call `ensure_open()` to acquire
 the handle explicitly.

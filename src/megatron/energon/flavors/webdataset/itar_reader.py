@@ -59,6 +59,7 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
     tar_filepaths: List[EPath]
     part_filter: Optional[Callable[[str], bool]]
     itar_files_cache: ReaderCache[int, ITarFile]
+    _tar_read_window_count: int
     sample_filter: Optional[Callable[[str], bool]]
     disable_cache: bool
 
@@ -71,6 +72,8 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         itar_cache_size: int = 5,
         sample_filter: Optional[Callable[[str], bool]] = None,
         disable_cache: bool = False,
+        *,
+        tar_read_window_count: int = 0,
     ):
         assert len(tar_filenames) == len(tar_filepaths), (
             f"tar_filenames length ({len(tar_filenames)}) does not match "
@@ -80,6 +83,7 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         self.tar_filenames = tar_filenames
         self.tar_filepaths = tar_filepaths
         self.part_filter = part_filter
+        self._tar_read_window_count = tar_read_window_count
         self.itar_files_cache = ReaderCache(
             itar_cache_size if not disable_cache else 1, self._open_cached_tar
         )
@@ -107,7 +111,11 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         raise NotImplementedError
 
     def _open_cached_tar(self, tar_file_id: int) -> ITarFile:
-        reader = self.tar_filepaths[tar_file_id].open_reader()
+        path = self.tar_filepaths[tar_file_id]
+        if self._tar_read_window_count:
+            reader = path.open_reader(read_window_count=self._tar_read_window_count)
+        else:
+            reader = path.open_reader(read_window_size=0)
         return ITarFile(reader=reader)
 
     @contextlib.contextmanager
@@ -123,7 +131,8 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
             return
 
         # Parser state and logical positions stay independent across threads.
-        with ITarFile(reader=self.tar_filepaths[tar_file_id].open_reader()) as tar_file:
+        path = self.tar_filepaths[tar_file_id]
+        with ITarFile(reader=path.open_reader(read_window_size=0)) as tar_file:
             yield tar_file
 
     def _get_part_by_raw_sample_pointer(
@@ -313,6 +322,7 @@ class ShardInfosITarReader(ITarReader[int], WorkerLocalResource, SamplePartReade
             itar_cache_size=itar_cache_size,
             sample_filter=sample_filter,
             disable_cache=disable_cache,
+            tar_read_window_count=max(1, index_read_ahead_windows),
         )
 
     def _get_itar_sample_pointer(self, idx: int) -> ITarSamplePointer:

@@ -617,8 +617,13 @@ class TestEPathS3PositionalReads(unittest.TestCase):
                     baseline = counts.copy()
                 with self.s3_source(mode) as (path, counts):
                     with ITarFile(
-                        reader=path.open_reader(prefetch_file=mode in ("memory", "disk"))
+                        reader=path.open_reader(
+                            prefetch_file=mode in ("memory", "disk"),
+                            read_window_size=128 * 1024,
+                            read_window_count=2,
+                        )
                     ) as archive:
+                        self.assertEqual(archive.reader.read_window_size, 0)
                         actual = {info.name: archive.read_member(info) for info in archive}
                         self.assertEqual(actual, payloads)
                     for method in ("GET", "HEAD"):
