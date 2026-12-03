@@ -106,6 +106,7 @@ class BaseWebdatasetFactory(
             part_filter=part_filter,
             sample_filter=self.sample_filter,
             itar_cache_size=parallel_shard_iters,
+            index_read_ahead_windows=parallel_shard_iters,
         )
 
     def as_file_store(self) -> "FileStore":

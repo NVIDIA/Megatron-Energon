@@ -12,7 +12,7 @@ from typing import (
 )
 
 from megatron.energon.epathlib import EPath
-from megatron.energon.flavors.jsonl.ijsonl import IJsonlFile, IJsonlIndexWriter
+from megatron.energon.flavors.jsonl.ijsonl import IJsonlIndexWriter
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +25,14 @@ class JsonlPreparator:
         path: Union[str, EPath],
     ) -> Generator[Dict[str, Any], None, None]:
         """
-        Yield example dataset content for a few samples.
+        Yield the raw bytes of each nonblank JSONL record.
 
         Args:
-            path: Path to the tar file.
+            path: Path to the JSONL file.
         """
         with EPath(path).open("rb") as f:
-            with IJsonlFile(f) as index_reader:
-                for entry in index_reader:
+            for entry in iter(f.readline, b""):
+                if entry.strip():
                     yield {"json": entry}
 
     @classmethod

@@ -39,8 +39,9 @@ This is particularly useful when you want to:
 
 `decoder = None` changes the representation of loaded parts; it does not avoid
 reading the tar member, remote object, or selected dataset column. Use a cooker
-`part_filter` to avoid loading unused parts. It is also not inherently faster if
-your code immediately decodes every payload in the same way.
+`part_filter` to omit unused parts. WebDataset and Parquet can skip reading filtered
+parts, while JSONL and BinIdx apply the filter after reading. Disabling decoding is
+also not inherently faster if your code immediately decodes every payload in the same way.
 
 ## Example: Build a JSONL Metadata Manifest
 
