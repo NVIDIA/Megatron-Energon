@@ -37,14 +37,12 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         part_filter: An optional filter function to select the json payload part.
     """
 
-    _worker_local_fields = {"ijsonl_file": lambda: None}
-
     jsonl_path: EPath
     sample_filter: Optional[Callable[[str], bool]]
     part_filter: Optional[Callable[[str], bool]]
 
     cached_offset_reader: CachedIJsonlOffsetReader
-    ijsonl_file: EPathReader | None = None
+    ijsonl_file: EPathReader
 
     def __init__(
         self,
@@ -60,7 +58,9 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
         self.cached_offset_reader = CachedIJsonlOffsetReader(
             jsonl_path, read_ahead_windows=index_read_ahead_windows
         )
-        self.ijsonl_file = jsonl_path.open_reader()
+        self.ijsonl_file = jsonl_path.open_reader(
+            read_window_count=max(1, index_read_ahead_windows)
+        )
 
     def __len__(self) -> int:
         return len(self.cached_offset_reader)
@@ -101,9 +101,6 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
             ),
         )
         if self.part_filter is None or self.part_filter("json"):
-            if self.ijsonl_file is None:
-                self.ijsonl_file = self.jsonl_path.open_reader()
-
             assert sample_pointer.byte_size > 0, (
                 "Size must contain at least the line terminator and a json object"
             )
@@ -197,8 +194,11 @@ class IJsonlReader(WorkerLocalResource, SamplePartFileReader[FilteredSample]):
     def get_total_size(self) -> int:
         return self.cached_offset_reader.get_total_size()
 
-    def close(self):
-        if self.ijsonl_file is not None:
-            self.ijsonl_file.close()
-            self.ijsonl_file = None
+    def worker_close(self) -> None:
         self.cached_offset_reader.close()
+
+    def close(self) -> None:
+        try:
+            self.ijsonl_file.release_handle()
+        finally:
+            self.cached_offset_reader.close()

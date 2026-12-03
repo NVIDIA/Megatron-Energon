@@ -244,6 +244,36 @@ class TestJsonlDataset(unittest.TestCase):
                 self.assertTrue(all(not stream.closed for stream in retained))
             self.assertTrue(all(stream.closed for stream in retained))
 
+    def test_thread_loader_shares_jsonl_payload_and_reopens_after_close(self):
+        path = self.dataset_path / "ds1.jsonl"
+        payload_streams = []
+        open_stream = EPathReader._open_stream
+
+        def track_payload(reader):
+            stream = open_stream(reader)
+            if reader._path == EPath(path):
+                payload_streams.append(stream)
+            return stream
+
+        with patch.object(EPathReader, "_open_stream", track_payload):
+            dataset = get_train_dataset(
+                path,
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=2),
+                batch_size=1,
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=10,
+                task_encoder=SimpleCookingTaskEncoder(),
+                repeat=False,
+            )
+            for expected_opens in (1, 2):
+                with get_savable_loader(dataset, pin_memory=False, worker_type="thread") as loader:
+                    self.assertEqual(
+                        sorted(index for batch in loader for index in batch.idx), list(range(55))
+                    )
+                    self.assertEqual(len(payload_streams), expected_opens)
+                    self.assertFalse(payload_streams[-1].closed)
+                self.assertTrue(all(stream.closed for stream in payload_streams))
+
     def test_recipe_all(self):
         torch.manual_seed(42)
         worker_config = WorkerConfig(

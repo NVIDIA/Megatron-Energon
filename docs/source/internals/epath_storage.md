@@ -38,8 +38,8 @@ Local readers default to a 128 KiB read window. Pass `read_window_size` in bytes
 or set it to zero for sparse reads or callers that already buffer. Set `read_window_count` to the
 number of independently advancing ranges sharing the reader. It defaults to one. The reader evicts
 the least recently used window when the cache fills. Reads that cross a window boundary use the
-underlying stream directly. Cached reads of indexed WebDataset Tar shards take their window count
-from the dataset's parallel shard iterators.
+underlying stream directly. JSONL payload reads and cached reads of indexed WebDataset Tar shards
+use the default size and take their window count from the dataset's parallel shard iterators.
 
 The reader opens eligible local handles during construction when there is descriptor headroom.
 Otherwise it opens on first read, size request, or context entry. Call `ensure_open()` to acquire
@@ -47,6 +47,7 @@ the handle explicitly.
 The reader's `size` property obtains the byte length once. For plain POSIX files, it uses the
 opened descriptor even if the path is replaced. For MSC object streams, it reuses MSC's size via
 seek-to-end and restores the cursor. Metadata-provider profiles retain their path size semantics.
+Call `release_handle()` after reads finish to release the stream and let the next access reopen it.
 Close the reader when finished. Each positional reader owns its handle. Reuse that reader for repeated reads
 of a file. Separate readers open separate handles, even when they read the same file.
 Remote seek/read operations serialize under the reader's lock.

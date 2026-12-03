@@ -311,13 +311,19 @@ class EPathReader:
             total += size
         return total
 
+    def release_handle(self) -> None:
+        """Release resources after readers finish. The next access reopens the stream."""
+        stream, self._stream = self._stream, None
+        self._size = None
+        if self._read_windows is not None:
+            self._read_windows.clear()
+        if stream is not None:
+            stream.close()
+
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            if self._read_windows is not None:
-                self._read_windows.clear()
-            if self._stream is not None:
-                self._stream.close()
+            self.release_handle()
 
     def __enter__(self) -> "EPathReader":
         self._ensure_open()
