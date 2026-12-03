@@ -14,6 +14,19 @@ if TYPE_CHECKING:
     from megatron.energon.epathlib.epath import EPath
 
 
+# Protect only the installation of child locks. Stream operations use the reader lock.
+_fork_lock = Lock()
+
+
+def _reset_fork_lock() -> None:
+    global _fork_lock
+    _fork_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_fork_lock)
+
+
 class EPathReader:
     """An owned file reader with explicit byte offsets and no mutable position.
 
@@ -27,6 +40,7 @@ class EPathReader:
     _prefetch_file: bool | None
     _stream: BinaryIO | None
     _lock: Lock
+    _lock_pid: int
     _pid: int
     _closed: bool
     _size: int | None
@@ -46,6 +60,7 @@ class EPathReader:
         self._closed = True
         self._size = None
         self._lock = Lock()
+        self._lock_pid = self._pid
         self._stream = self._preopen_local()
         self._closed = False
 
@@ -88,31 +103,40 @@ class EPathReader:
         """Acquire the stream now without reading a byte range."""
         self._ensure_open()
 
-    def _ensure_open(self) -> BinaryIO:
-        if self._closed:
-            raise ValueError("I/O operation on closed reader")
-        pid = os.getpid()
-        if self._pid != pid:
-            self._lock = Lock()
+    def _reset_after_fork(self, pid: int) -> None:
+        with _fork_lock:
+            if self._lock_pid != pid:
+                # The inherited reader lock may belong to a thread that no longer exists.
+                self._lock = Lock()
+                self._lock_pid = pid
+
+        with self._lock:
+            if self._pid == pid:
+                return
+
             stream = self._stream
-            if (
+            # Plain POSIX handles can be reused with positional reads and fstat.
+            if not (
                 type(stream) is PosixFile
                 and (hasattr(os, "pread") or hasattr(os, "preadv"))
                 and getattr(stream._storage_client, "_metadata_provider", True) is None
                 and getattr(self._path.fs, "_metadata_provider", True) is None
             ):
-                # Positional reads and fstat do not use the inherited file cursor or MSC client.
-                self._pid = pid
-                return stream
-
-            if stream is not None:
-                stream.close()
-                self._stream = None
-            # MSC clears its client cache on fork. Resolve the profile again for fresh locks.
-            profile = getattr(self._path.fs, "profile", self._path.profile)
-            self._path.fs, _ = msc.resolve_storage_client(f"msc://{profile}")
-            self._size = None
+                if stream is not None:
+                    stream.close()
+                    self._stream = None
+                # MSC clears its client cache on fork. Resolve the profile again for fresh locks.
+                profile = getattr(self._path.fs, "profile", self._path.profile)
+                self._path.fs, _ = msc.resolve_storage_client(f"msc://{profile}")
+                self._size = None
             self._pid = pid
+
+    def _ensure_open(self) -> BinaryIO:
+        if self._closed:
+            raise ValueError("I/O operation on closed reader")
+        pid = os.getpid()
+        if self._pid != pid:
+            self._reset_after_fork(pid)
 
         stream = self._stream
         if stream is None:

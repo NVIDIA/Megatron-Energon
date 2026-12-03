@@ -325,6 +325,73 @@ class TestEPathPositionalReads(unittest.TestCase):
             self.assertEqual(run_child(cursor_child), (self.payload[1000:1100], True))
             self.assertEqual(inherited_stream.tell(), 0)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_concurrent_first_reads_after_fork_reopen_once(self):
+        path = EPath(self.path)
+        path.fs = SimpleNamespace(
+            profile="cursor-reader",
+            get_posix_path=lambda _path: None,
+            open=lambda *args, **kwargs: io.BytesIO(self.payload),
+        )
+        ctx = multiprocessing.get_context("fork")
+        parent, child = ctx.Pipe(duplex=False)
+
+        with path.open_reader() as reader:
+
+            def read_in_child():
+                resolving, resume, second_started, duplicate = (Event() for _ in range(4))
+                fresh_client = SimpleNamespace(open=path.fs.open)
+
+                def resolve(_url):
+                    if resolving.is_set():
+                        duplicate.set()
+                    resolving.set()
+                    if not resume.wait(5):
+                        raise TimeoutError("Timed out waiting to finish the fork transition")
+                    return fresh_client, ""
+
+                def second_read():
+                    second_started.set()
+                    return reader.read_at(8, 4)
+
+                try:
+                    with (
+                        patch(
+                            "megatron.energon.epathlib.reader.msc.resolve_storage_client",
+                            side_effect=resolve,
+                        ) as resolved,
+                        ThreadPoolExecutor(2) as threads,
+                    ):
+                        first = threads.submit(reader.read_at, 0, 4)
+                        try:
+                            self.assertTrue(resolving.wait(5))
+                            second = threads.submit(second_read)
+                            self.assertTrue(second_started.wait(5))
+                            duplicate.wait(0.5)
+                        finally:
+                            resume.set()
+                        child.send((first.result(5), second.result(5), resolved.call_count))
+                except BaseException as exc:
+                    child.send(repr(exc))
+                finally:
+                    reader.close()
+                    child.close()
+
+            process = ctx.Process(target=read_in_child)
+            try:
+                process.start()
+                child.close()
+                self.assertTrue(parent.poll(15), "Forked reader did not respond")
+                self.assertEqual(parent.recv(), (self.payload[:4], self.payload[8:12], 1))
+                process.join(5)
+                self.assertEqual(process.exitcode, 0)
+            finally:
+                parent.close()
+                child.close()
+                if process.pid is not None and process.is_alive():
+                    process.terminate()
+                    process.join(5)
+
     def test_remote_profiles_keep_distinct_backing_files(self):
         first, second = EPath(self.path), EPath(self.path)
         for path, profile, content in ((first, "one", b"first"), (second, "two", b"second")):
