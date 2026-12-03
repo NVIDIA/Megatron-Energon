@@ -38,6 +38,20 @@ Avoid sparse, extremely wide slices on remote storage when a narrower access pat
 Mapped arrays and readers are context managers and must be closed when the owner is finished. Do not put an
 open file, stream, or memory map into dataset configuration or checkpoint state.
 
+## Frozen construction metadata
+
+For snapshot creation, reuse, and lifecycle requirements, see
+[Speeding up dataset construction with metadata snapshots](../advanced/metadata_snapshot.md).
+
+### Metadata snapshot package format
+
+The JSON package contains four maps: `contents`, `file_checks`, `sizes`, and
+`jsonl_sizes`. Their keys are logical EPath strings. `contents` stores file bytes
+encoded as Base64 or `null` for metadata opens that raised `FileNotFoundError`.
+`file_checks` stores `is_file()` results, including `false`. `sizes` stores
+file sizes in bytes, and `jsonl_sizes` stores terminal byte offsets from JSONL
+indexes.
+
 ## Worker and cache ownership
 
 Open storage resources inside the worker that consumes them. Forked or spawned workers must not rely on a
