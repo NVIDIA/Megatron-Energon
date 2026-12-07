@@ -222,7 +222,7 @@ class EPath:
 
         Eligible local handles open during construction when there is descriptor
         headroom. Otherwise the stream opens on first access or context entry.
-        Local files use aligned 128 KiB read windows by default. Set read_window_size
+        Local files use aligned 32 KiB read windows by default. Set read_window_size
         in bytes to change the size, or pass zero to disable caching. Set
         read_window_count to the number of ranges being read in parallel.
         Close the reader when finished.

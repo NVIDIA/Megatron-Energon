@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from megatron.energon.epathlib.epath import EPath
 
 
-DEFAULT_READ_WINDOW_SIZE = 128 * 1024
+DEFAULT_READ_WINDOW_SIZE = 32 * 1024
 
 
 # Protect only the installation of child locks. Stream operations use the reader lock.
