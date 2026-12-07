@@ -50,9 +50,10 @@ Your `sample_loader` method must accept a dictionary as argument and return a di
 the webdataset samples and the resulting dictionary keys should map to the corresponding sample class members.
 In this case an {py:class}`OCRSample <megatron.energon.OCRSample>`.
 
-With the optional `part_filter` method, you can prevent unused payload parts
-from being loaded. Given a logical part name, the method returns `True` when the
-part should be kept. The meaning of the name depends on the dataset format:
+The optional `part_filter` method controls which payload parts are returned.
+Given a logical part name, the method returns `True` when the part should be kept.
+JSONL and BinIdx still read the payload before filtering it. The meaning of the
+part name depends on the dataset format:
 
 | Dataset format | Names passed to `part_filter` |
 | --- | --- |

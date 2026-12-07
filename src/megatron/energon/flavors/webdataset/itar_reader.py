@@ -31,6 +31,7 @@ from megatron.energon.flavors.webdataset.itar import (
     ITarRawSamplePartPointer,
     ITarSamplePointer,
 )
+from megatron.energon.reader_cache import ReaderCache
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.worker_local import WorkerLocalFields, WorkerLocalResource
 
@@ -50,19 +51,15 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         part_filter: An optional filter function to select parts of the samples.
         itar_cache_size: The number of tar readers to keep open at the same time.
         sample_filter: An optional filter function to select samples by their key.
-        disable_cache: If True, disables caching of open tar files and opens a fresh tar file
-            for every read. This mode avoids sharing tar file handles across threads and is
-            intended to be thread-safe.
+        disable_cache: If True, opens an independent tar reader for each read.
     """
-
-    _worker_local_fields = {"itar_files_cache": dict}
 
     base_path: EPath
     tar_filenames: List[str]
     tar_filepaths: List[EPath]
-    itar_cache_size: int
     part_filter: Optional[Callable[[str], bool]]
-    itar_files_cache: Dict[int, ITarFile]
+    itar_files_cache: ReaderCache[int, ITarFile]
+    _tar_read_window_count: int
     sample_filter: Optional[Callable[[str], bool]]
     disable_cache: bool
 
@@ -75,6 +72,8 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         itar_cache_size: int = 5,
         sample_filter: Optional[Callable[[str], bool]] = None,
         disable_cache: bool = False,
+        *,
+        tar_read_window_count: int = 0,
     ):
         assert len(tar_filenames) == len(tar_filepaths), (
             f"tar_filenames length ({len(tar_filenames)}) does not match "
@@ -84,8 +83,10 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         self.tar_filenames = tar_filenames
         self.tar_filepaths = tar_filepaths
         self.part_filter = part_filter
-        self.itar_files_cache = {}
-        self.itar_cache_size = itar_cache_size
+        self._tar_read_window_count = tar_read_window_count
+        self.itar_files_cache = ReaderCache(
+            itar_cache_size if not disable_cache else 1, self._open_cached_tar
+        )
         self.sample_filter = sample_filter
         self.disable_cache = disable_cache
 
@@ -102,40 +103,20 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         raise NotImplementedError
 
     def close(self):
-        """Close all cached tar files, even if closing one of them fails."""
-        tar_files, self.itar_files_cache = list(self.itar_files_cache.values()), {}
-        with contextlib.ExitStack() as stack:
-            for tar_file in tar_files:
-                # Callbacks run in reverse order: first the file object, then the tar file
-                stack.callback(tar_file.close)
-                stack.callback(tar_file.fileobj.close)
+        self.itar_files_cache.close()
 
     @abstractmethod
     def _get_itar_sample_pointer(self, idx: T_index) -> ITarSamplePointer:
         """Get the ITarSample object for the given index."""
         raise NotImplementedError
 
-    def _get_itarfile_cached(self, tar_file_id: int) -> ITarFile:
-        """
-        Get the ITarFile object for the given tar file id.
-        If the file is not already open, open it. If we exceed
-        the global cache limit, close the least recently used file.
-        """
-        if tar_file_id not in self.itar_files_cache:
-            file_object = self.tar_filepaths[tar_file_id].open(mode="rb")
-            tar_file = ITarFile.open(fileobj=file_object, mode="r:")
-            self.itar_files_cache[tar_file_id] = tar_file
-
-        # If we hit the limit of open files, close the least recently used file
-        while len(self.itar_files_cache) > self.itar_cache_size:
-            # Get the oldest file
-            lru_key = next(iter(self.itar_files_cache))
-
-            self.itar_files_cache[lru_key].fileobj.close()
-            self.itar_files_cache[lru_key].close()
-            del self.itar_files_cache[lru_key]
-
-        return self.itar_files_cache[tar_file_id]
+    def _open_cached_tar(self, tar_file_id: int) -> ITarFile:
+        path = self.tar_filepaths[tar_file_id]
+        if self._tar_read_window_count:
+            reader = path.open_reader(read_window_count=self._tar_read_window_count)
+        else:
+            reader = path.open_reader(read_window_size=0)
+        return ITarFile(reader=reader)
 
     @contextlib.contextmanager
     def _open_itarfile(self, tar_file_id: int) -> Generator[ITarFile, None, None]:
@@ -146,14 +127,13 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         - If caching is disabled, opens a fresh ITarFile for the duration of the context.
         """
         if not self.disable_cache:
-            yield self._get_itarfile_cached(tar_file_id)
+            yield self.itar_files_cache[tar_file_id]
             return
 
-        # Open a fresh tar file handle for this access. This avoids sharing file positions
-        # and tarfile internal state across threads.
-        with self.tar_filepaths[tar_file_id].open(mode="rb") as file_object:
-            with ITarFile.open(fileobj=file_object, mode="r:") as tar_file:
-                yield tar_file
+        # Parser state and logical positions stay independent across threads.
+        path = self.tar_filepaths[tar_file_id]
+        with ITarFile(reader=path.open_reader(read_window_size=0)) as tar_file:
+            yield tar_file
 
     def _get_part_by_raw_sample_pointer(
         self,
@@ -173,11 +153,9 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         shard_name = self.tar_filenames[raw_sample_pointer.tar_file_id]
 
         with self._open_itarfile(raw_sample_pointer.tar_file_id) as tar_file:
-            # Get the raw data from the tar file
-            rest = tar_file.fileobj.tell()
-            tar_file.fileobj.seek(raw_sample_pointer.raw_byte_offset)
-            raw_data = tar_file.fileobj.read(raw_sample_pointer.raw_byte_size)
-            tar_file.fileobj.seek(rest)
+            raw_data = tar_file.read_at(
+                raw_sample_pointer.raw_byte_offset, raw_sample_pointer.raw_byte_size
+            )
 
         return raw_data, SourceInfo(
             dataset_path=self.base_path,
@@ -251,7 +229,7 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
                     take_entry = self.part_filter is None or self.part_filter(cur_ext)
 
                 if take_entry:
-                    member_bytes = tar_file.extractfile(tarinfo).read()
+                    member_bytes = tar_file.read_member(tarinfo)
                     group_parts[cur_ext] = member_bytes
                     file_names.append(fname)
         if sample_base_name is None:
@@ -299,6 +277,8 @@ class ShardInfosITarReader(ITarReader[int], WorkerLocalResource, SamplePartReade
         itar_cache_size: int = 5,
         sample_filter: Optional[Callable[[str], bool]] = None,
         disable_cache: bool = False,
+        *,
+        index_read_ahead_windows: int = 0,
     ):
         if disable_cache:
             raise NotImplementedError("disable_cache is not supported for ShardInfosITarReader yet")
@@ -330,7 +310,9 @@ class ShardInfosITarReader(ITarReader[int], WorkerLocalResource, SamplePartReade
         tar_filepaths = [p[1] for p in cur_tar_files.values()]
 
         # Instantiate cached reader for the .tar.idx files
-        self.cached_offset_reader = CachedItarOffsetReader(cache_size=itar_cache_size)
+        self.cached_offset_reader = CachedItarOffsetReader(
+            cache_size=itar_cache_size, read_ahead_windows=index_read_ahead_windows
+        )
 
         super().__init__(
             base_path=base_path,
@@ -340,6 +322,7 @@ class ShardInfosITarReader(ITarReader[int], WorkerLocalResource, SamplePartReade
             itar_cache_size=itar_cache_size,
             sample_filter=sample_filter,
             disable_cache=disable_cache,
+            tar_read_window_count=max(1, index_read_ahead_windows),
         )
 
     def _get_itar_sample_pointer(self, idx: int) -> ITarSamplePointer:
@@ -565,15 +548,4 @@ class SqliteITarEntryReader(ITarReader[str], PartFileReader[bytes]):
         if hasattr(self, "sqlite_reader") and self.sqlite_reader is not None:
             self.sqlite_reader.close()
 
-        # Close any open ITarFiles (using parent class implementation)
-        for tar_file_id in list(self.itar_files_cache.keys()):
-            tar_file = self.itar_files_cache[tar_file_id]
-            if (
-                tar_file is not None
-                and hasattr(tar_file, "fileobj")
-                and tar_file.fileobj is not None
-            ):
-                tar_file.fileobj.close()
-            if tar_file is not None and hasattr(tar_file, "close"):
-                tar_file.close()
-            del self.itar_files_cache[tar_file_id]
+        super().close()

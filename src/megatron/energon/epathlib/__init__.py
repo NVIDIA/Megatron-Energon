@@ -7,10 +7,12 @@ from megatron.energon.epathlib.mapped_array import (
     EPathNumpyMappedArray,
     EPathReadMappedArray,
 )
+from megatron.energon.epathlib.reader import EPathReader
 
 __all__ = [
     "DEFAULT_PROFILE_NAME",
     "EPath",
+    "EPathReader",
     "EPathMappedArray",
     "EPathNumpyMappedArray",
     "EPathReadMappedArray",

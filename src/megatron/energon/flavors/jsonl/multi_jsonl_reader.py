@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 from bisect import bisect_right
-from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable, Optional
 
 from megatron.energon.cache import FileStore
@@ -11,6 +10,7 @@ from megatron.energon.flavors.common.manifest.types import ShardInfo
 from megatron.energon.flavors.common.reader import IndexedSampleReader
 from megatron.energon.flavors.common.sample_record import FilteredSample, IndexedRestoreKey
 from megatron.energon.flavors.jsonl.ijsonl import IJsonlIndexReader
+from megatron.energon.reader_cache import ReaderCache
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.worker_local import WorkerLocalResource
 
@@ -25,29 +25,27 @@ class MultiJsonlReader(WorkerLocalResource, IndexedSampleReader[FilteredSample])
     cumulative_counts: list[int]
     #: Per-thread validation and reader cache for JSONL shards opened on demand.
     _validated_shards: set[int]
-    _readers: OrderedDict[int, "IJsonlReader"]
+    _readers: ReaderCache[int, "IJsonlReader"]
+    _index_read_ahead_windows: int
     path: EPath
     shards: list[ShardInfo]
-    index_cache_size: int
-    reader_cache_size: int
     part_filter: Callable[[str], bool] | None
 
-    _worker_local_fields = {"_validated_shards": set, "_readers": OrderedDict}
+    _worker_local_fields = {"_validated_shards": set}
 
     def __init__(
         self,
         path: EPath,
         shards: list[ShardInfo],
         *,
-        index_cache_size: int = 5,
         reader_cache_size: int = 16,
+        index_read_ahead_windows: int = 0,
         part_filter: Optional[Callable[[str], bool]] = None,
     ):
         assert shards, f"No JSONL shards found for {path}"
         self.path = path
         self.shards = shards
-        self.index_cache_size = index_cache_size
-        self.reader_cache_size = reader_cache_size
+        self._index_read_ahead_windows = index_read_ahead_windows
         self.part_filter = part_filter
         # Counts come from the manifest; shard indexes are only opened when a shard is first read.
         self.cumulative_counts = []
@@ -56,7 +54,7 @@ class MultiJsonlReader(WorkerLocalResource, IndexedSampleReader[FilteredSample])
             running += shard.count
             self.cumulative_counts.append(running)
         self._validated_shards = set()
-        self._readers = OrderedDict()
+        self._readers = ReaderCache(reader_cache_size, self._open_shard_reader)
 
     def __len__(self) -> int:
         return self.cumulative_counts[-1] if self.cumulative_counts else 0
@@ -78,25 +76,15 @@ class MultiJsonlReader(WorkerLocalResource, IndexedSampleReader[FilteredSample])
             )
         self._validated_shards.add(shard_idx)
 
-    def _reader_for_shard(self, shard_idx: int):
+    def _open_shard_reader(self, shard_idx: int) -> "IJsonlReader":
         from megatron.energon.flavors.jsonl.ijsonl_reader import IJsonlReader
 
-        if shard_idx in self._readers:
-            reader = self._readers.pop(shard_idx)
-            self._readers[shard_idx] = reader
-            return reader
-
         self._validate_shard(shard_idx)
-        reader = IJsonlReader(
+        return IJsonlReader(
             self.shards[shard_idx].path,
-            index_cache_size=self.index_cache_size,
             part_filter=self.part_filter,
+            index_read_ahead_windows=self._index_read_ahead_windows,
         )
-        self._readers[shard_idx] = reader
-        while len(self._readers) > self.reader_cache_size:
-            _old_idx, old_reader = self._readers.popitem(last=False)
-            old_reader.close()
-        return reader
 
     def _locate(self, idx: int) -> tuple[int, int]:
         if idx < 0 or idx >= len(self):
@@ -137,7 +125,8 @@ class MultiJsonlReader(WorkerLocalResource, IndexedSampleReader[FilteredSample])
                 full_entry_name = True
             idx = int(idx)
         shard_idx, local_idx = self._locate(idx)
-        sample = self._reader_for_shard(shard_idx)[local_idx]
+        reader = self._readers[shard_idx]
+        sample = reader[local_idx]
         if sample is None:
             return None
         sample = self._with_global_metadata(
@@ -152,9 +141,7 @@ class MultiJsonlReader(WorkerLocalResource, IndexedSampleReader[FilteredSample])
         return sample
 
     def close(self) -> None:
-        for reader in self._readers.values():
-            reader.close()
-        self._readers.clear()
+        self._readers.close()
 
 
 class MultiJsonlFileStore(FileStore[bytes]):
