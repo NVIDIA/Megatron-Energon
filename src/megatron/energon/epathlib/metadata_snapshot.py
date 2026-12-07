@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_CONTENT_BYTES = 64 * 1024 * 1024
 _COPY_CHUNK_BYTES = 64 * 1024
-_MAGIC = b"ENRGMS02"
-_FOOTER = struct.Struct("<8sQ")
+_MAGIC = b"ENRGMS03"
+_HEADER = struct.Struct("<8sQ")
 
 
 class _SnapshotRange(io.RawIOBase):
@@ -75,6 +75,36 @@ class _SnapshotRange(io.RawIOBase):
 
 @dataclass(frozen=True)
 class MetadataSnapshot:
+    """Index of a binary snapshot of dataset construction metadata.
+
+    The file starts with a 16-byte header (``<8sQ``): the 8-byte magic
+    ``ENRGMS03`` identifies the format version, followed by a little-endian
+    unsigned 64-bit offset to the index. The offset is measured from the start
+    of the file. Raw metadata file bytes follow the header, and the UTF-8 JSON
+    index runs from the index offset to EOF.
+
+    For example, a snapshot with two captured files of 4 and 3 bytes::
+
+        Offset  0                      16        20        23             EOF
+                | ENRGMS03 | index: 23 | first   | second  | JSON index   |
+                |<-- 16-byte header -->|<--- raw bytes --->|              |
+
+    The JSON index then contains ``"contents": {"first": [16, 4], "second": [20, 3]}``,
+    using short paths for illustration.
+
+    The index is a JSON object with four maps keyed by logical EPath strings:
+
+    - ``contents`` maps paths to ``[offset, length]`` byte ranges within the
+      raw payload, or ``null`` if opening the file raised ``FileNotFoundError``.
+      Offsets are absolute. An absent key means the open was never captured.
+    - ``file_checks`` stores boolean ``EPath.is_file()`` results.
+    - ``sizes`` stores physical file sizes in bytes.
+    - ``jsonl_index_current`` stores boolean JSONL index freshness results,
+      keyed by the JSONL data path.
+
+    Replay loads the header and index up front and reads the payload on demand.
+    """
+
     contents: dict[str, tuple[int, int] | None] = field(default_factory=dict)
     file_checks: dict[str, bool] = field(default_factory=dict)
     sizes: dict[str, int] = field(default_factory=dict)
@@ -84,19 +114,16 @@ class MetadataSnapshot:
 
     @classmethod
     def load(cls, stream: BinaryIO) -> "MetadataSnapshot":
-        """Load the end-of-file header and index. The caller owns the stream."""
-        footer_offset = stream.seek(0, io.SEEK_END) - _FOOTER.size
-        if footer_offset <= 0:
-            raise ValueError("Invalid metadata snapshot footer")
-        stream.seek(footer_offset)
-        footer = stream.read(_FOOTER.size)
-        if len(footer) != _FOOTER.size:
-            raise ValueError("Invalid metadata snapshot footer")
-        magic, index_offset = _FOOTER.unpack(footer)
-        if magic != _MAGIC or not 0 <= index_offset < footer_offset:
-            raise ValueError("Invalid metadata snapshot footer")
+        """Load the header and index. The caller owns the stream."""
+        stream.seek(0)
+        header = stream.read(_HEADER.size)
+        if len(header) != _HEADER.size:
+            raise ValueError("Invalid metadata snapshot header")
+        magic, index_offset = _HEADER.unpack(header)
+        if magic != _MAGIC or not _HEADER.size <= index_offset < stream.seek(0, io.SEEK_END):
+            raise ValueError("Invalid metadata snapshot header")
         stream.seek(index_offset)
-        document = json.loads(stream.read(footer_offset - index_offset))
+        document = json.load(stream)
         contents = {}
         for path, entry in document["contents"].items():
             if entry is None:
@@ -108,7 +135,7 @@ class MetadataSnapshot:
             if (
                 type(offset) is not int
                 or type(length) is not int
-                or offset < 0
+                or offset < _HEADER.size
                 or length < 0
                 or offset + length > index_offset
             ):
@@ -140,6 +167,7 @@ class _MetadataCapture:
     def __init__(self, stream: BinaryIO, max_file_bytes: int) -> None:
         self.max_file_bytes = max_file_bytes
         self.stream = stream
+        self.stream.write(_HEADER.pack(_MAGIC, 0))
         self.snapshot = MetadataSnapshot()
         self.captured_bytes = 0
 
@@ -176,7 +204,7 @@ class _MetadataCapture:
         self.snapshot.contents.setdefault(path, None)
 
     def finish(self) -> None:
-        """Append the index and its footer without revisiting the payload."""
+        """Append the index and update its offset in the header."""
         index_offset = self.stream.tell()
         document = {
             "contents": self.snapshot.contents,
@@ -185,7 +213,8 @@ class _MetadataCapture:
             "jsonl_index_current": self.snapshot.jsonl_index_current,
         }
         self.stream.write(json.dumps(document, sort_keys=True, separators=(",", ":")).encode())
-        self.stream.write(_FOOTER.pack(_MAGIC, index_offset))
+        self.stream.seek(0)
+        self.stream.write(_HEADER.pack(_MAGIC, index_offset))
 
 
 _ACTIVE_SNAPSHOT: contextvars.ContextVar[MetadataSnapshot | _MetadataCapture | None] = (

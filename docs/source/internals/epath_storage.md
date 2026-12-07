@@ -97,9 +97,9 @@ For snapshot creation, reuse, and lifecycle requirements, see
 
 ### Metadata snapshot package format
 
-The binary snapshot stores raw file contents, followed by a JSON index and a
-fixed-size header at the end with the format version and index offset. The JSON
-index contains four maps keyed by logical EPath strings.
+The binary snapshot starts with a fixed-size header containing the format
+version and index offset, followed by raw file contents and a JSON index.
+The JSON index contains four maps keyed by logical EPath strings.
 `contents` stores byte offsets and lengths, or `null` for metadata opens that
 raised `FileNotFoundError`.
 `file_checks` stores `is_file()` results, including `false`. `sizes` stores

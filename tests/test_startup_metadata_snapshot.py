@@ -214,9 +214,9 @@ class SnapshotTest(unittest.TestCase):
                         with use_metadata_snapshot(snapshot, create=create):
                             self.fail("Both modes require a path before construction starts")
             package.write_bytes(b"not a snapshot file")
-            with self.assertRaisesRegex(ValueError, "Invalid metadata snapshot footer"):
+            with self.assertRaisesRegex(ValueError, "Invalid metadata snapshot header"):
                 with use_metadata_snapshot(package):
-                    self.fail("Reading requires a valid snapshot footer")
+                    self.fail("Reading requires a valid snapshot header")
 
     def test_failed_creation_preserves_snapshot_and_nested_context(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -354,10 +354,7 @@ class SnapshotTest(unittest.TestCase):
                     snapshot = MetadataSnapshot.load(blob)
                 _, length = snapshot.contents[str(first)]
                 index_offset = max(start + size for start, size in snapshot.contents.values())
-                footer_offset = len(blob.getvalue()) - 16
-                self.assertEqual(
-                    reads, [(footer_offset, 16), (index_offset, footer_offset - index_offset)]
-                )
+                self.assertEqual(reads, [(0, 16), (index_offset, -1)])
                 with (
                     snapshot.open(str(first)) as left,
                     snapshot.open(str(second)) as right,
