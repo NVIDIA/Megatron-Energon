@@ -19,10 +19,10 @@ def load_yaml_json(path: EPath) -> Any:
         The parsed YAML or JSON data as a native Python object.
     """
     if path.name.endswith(".yaml"):
-        with path.open("rb") as f:
+        with path.open_metadata() as f:
             return load_yaml(f)
     elif path.name.endswith(".json"):
-        with path.open("rb") as f:
+        with path.open_metadata() as f:
             return json.load(f)
     else:
         raise ValueError(f"Invalid file extension: {path.name}")

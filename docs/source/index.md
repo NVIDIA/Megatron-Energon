@@ -47,6 +47,7 @@ caption: Advanced Usage
 maxdepth: 2
 ---
 advanced/remote_dataset
+advanced/metadata_snapshot
 advanced/crude_datasets
 advanced/data_processing
 advanced/filter_index

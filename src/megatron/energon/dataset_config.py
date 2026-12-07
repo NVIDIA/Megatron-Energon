@@ -36,9 +36,8 @@ def load_config(
     if isinstance(path, dict):
         data = path
     else:
-        # Read the config from a file
-        with path.open("rb") as f:
-            data: dict = load_yaml(f)
+        with path.open_metadata() as f:
+            data = load_yaml(f)
 
     return parser.raw_to_instance(data, default_type, default_kwargs=default_kwargs)
 

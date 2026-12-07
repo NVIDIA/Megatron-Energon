@@ -14,8 +14,11 @@ import sys
 import tempfile
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import List
+from unittest.mock import patch
 
 import torch
 import webdataset as wds
@@ -40,6 +43,7 @@ from megatron.energon.cache.base import CachePool
 from megatron.energon.cli.main import prepare_media_command
 from megatron.energon.decoders import SampleDecoder
 from megatron.energon.edataclass import edataclass
+from megatron.energon.epathlib import EPathReader
 from megatron.energon.epathlib.epath import EPath
 from megatron.energon.errors import reraise_exception
 from megatron.energon.flavors.base_dataset import Sample
@@ -52,6 +56,7 @@ from megatron.energon.media.filesystem_prepare import prepare_filesystem_dataset
 from megatron.energon.media.metadata import AVMetadata, ImageMetadata
 from megatron.energon.source_info import SourceInfo
 from megatron.energon.task_encoder.cooking import cooker
+from megatron.energon.worker_local import thread_worker_scope
 from tests.epath_s3_emulator import setup_s3_emulator
 
 
@@ -981,6 +986,7 @@ class TestDataset(unittest.TestCase):
         (blob_path / "bundle.bin").write_bytes(b"0123456789abcdef")
 
         store = ByteRangeStore(blob_path)
+        self.addCleanup(store.close)
         assert store.get("bundle.bin#bytes=2:4") == b"2345"
         assert store.read_range("bundle.bin", 6, 3) == b"678"
 
@@ -1010,6 +1016,101 @@ class TestDataset(unittest.TestCase):
             store.read_range("../outside.bin", 0, 1)
         with self.assertRaises(IOError):
             store.read_range("bundle.bin", 15, 2)
+
+    def test_byte_range_store_reuses_readers_until_eviction_or_close(self):
+        root = EPath(self.dataset_path)
+        (root / "first.bin").write_bytes(b"abcdef")
+        (root / "second.bin").write_bytes(b"123456")
+        store = ByteRangeStore(root, max_open_files=1)
+        self.addCleanup(store.close)
+        with patch.object(root.fs, "open", wraps=root.fs.open) as opened:
+            assert store.read_range("first.bin", 0, 2) == b"ab"
+            assert store.get("first.bin#bytes=3:2") == b"de"
+            assert opened.call_count == 1
+
+            with thread_worker_scope():
+                assert store.read_range("first.bin", 1, 2) == b"bc"
+                store.worker_close()
+            assert store.read_range("first.bin", 4, 2) == b"ef"
+            assert opened.call_count == 2
+
+            assert store.read_range("second.bin", 1, 2) == b"23"
+            assert store.read_range("first.bin", 0, 2) == b"ab"
+            assert opened.call_count == 4
+
+            store.close()
+            assert store.read_range("first.bin", 0, 2) == b"ab"
+            assert opened.call_count == 5
+
+    def test_byte_range_store_keeps_active_reads_open(self):
+        root = EPath(self.dataset_path)
+        (root / "first.bin").write_bytes(b"abcdef")
+        (root / "second.bin").write_bytes(b"123456")
+        store = ByteRangeStore(root, max_open_files=1)
+        self.addCleanup(store.close)
+        read_at = EPathReader.read_at
+
+        for close_store in (False, True):
+            with self.subTest(close_store=close_store):
+                started, resume = Event(), Event()
+                active = []
+
+                def pause_read(reader, offset, size):
+                    if offset == 1:
+                        active.append(reader)
+                        started.set()
+                        assert resume.wait(5), "Timed out waiting to finish the range read"
+                    return read_at(reader, offset, size)
+
+                with (
+                    patch.object(EPathReader, "read_at", pause_read),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    first = executor.submit(store.read_range, "first.bin", 1, 2)
+                    try:
+                        assert started.wait(5), "Timed out waiting for the range read"
+                        if close_store:
+                            store.close()
+                        else:
+                            assert store.read_range("second.bin", 0, 2) == b"12"
+                        assert not active[0].closed
+                    finally:
+                        resume.set()
+                    assert first.result(timeout=5) == b"bc"
+                    assert active[0].closed
+
+    def test_byte_range_cache_open_does_not_block_other_files(self):
+        root = EPath(self.dataset_path)
+        (root / "slow.bin").write_bytes(b"abc")
+        (root / "cached.bin").write_bytes(b"xyz")
+        store = ByteRangeStore(root)
+        self.addCleanup(store.close)
+        self.assertEqual(store.read_range("cached.bin", 0, 1), b"x")
+        opening, resume = Event(), Event()
+        original_open = root.fs.open
+
+        def open_file(path, *args, **kwargs):
+            if path.endswith("/slow.bin"):
+                opening.set()
+                if not resume.wait(10):
+                    raise TimeoutError("Timed out waiting to open slow.bin")
+            return original_open(path, *args, **kwargs)
+
+        with (
+            patch.object(root.fs, "open", side_effect=open_file) as opened,
+            ThreadPoolExecutor(3) as threads,
+        ):
+            first = threads.submit(store.read_range, "slow.bin", 0, 1)
+            try:
+                self.assertTrue(opening.wait(5))
+                second = threads.submit(store.read_range, "slow.bin", 1, 1)
+                cached = threads.submit(store.read_range, "cached.bin", 1, 1)
+                self.assertEqual(cached.result(5), b"y")
+            finally:
+                resume.set()
+            self.assertEqual(first.result(5), b"a")
+            self.assertEqual(second.result(5), b"b")
+            opened.assert_called_once()
 
     def test_aux_byterange_reference(self):
         blob_path = self.dataset_path / "byte_blobs"
