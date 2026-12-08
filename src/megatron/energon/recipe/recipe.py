@@ -49,6 +49,9 @@ class AuxFileStoreReference:
 @edataclass
 class AuxDatasetReference:
     path: Union[str, EPath]
+    #: Number of tar files each worker keeps open for reading this dataset. If None, the file
+    # store's default is used.
+    max_open_files: Optional[int] = None
 
     def _resolve_path(self, recipe_path: Optional[EPath]) -> EPath:
         assert recipe_path is not None
@@ -68,7 +71,9 @@ class AuxDatasetReference:
 
     def get_file_store(self) -> FileStore:
         assert isinstance(self.path, EPath), "Missing call to post_initialize"
-        return WebdatasetFileStore(self.path)
+        if self.max_open_files is None:
+            return WebdatasetFileStore(self.path)
+        return WebdatasetFileStore(self.path, max_open_files=self.max_open_files)
 
 
 @edataclass

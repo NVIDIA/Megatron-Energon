@@ -1175,6 +1175,51 @@ class TestDataset(unittest.TestCase):
                 store.close()
                 assert open_tar_files() == 0
 
+    def test_aux_dataset_max_open_files(self):
+        recipe_path = self.dataset_path / "aux_limit_recipe.yaml"
+        recipe_path.write_text(
+            "\n".join(
+                [
+                    "__module__: megatron.energon",
+                    "__class__: Recipe",
+                    "splits:",
+                    "  train:",
+                    "    path: ds1",
+                    "    aux:",
+                    "      pkl_source:",
+                    "        path: ds2",
+                    "        max_open_files: 2",
+                    "      fs_source: filesystem://.",
+                    "    tags:",
+                    "      crude_type: aux_random_access",
+                ]
+            )
+        )
+        worker_config = WorkerConfig(rank=0, world_size=1, num_workers=2)
+        with patch.object(
+            WebdatasetFileStore,
+            "__init__",
+            autospec=True,
+            side_effect=WebdatasetFileStore.__init__,
+        ) as init:
+            dataset = get_train_dataset(
+                recipe_path,
+                batch_size=2,
+                worker_config=worker_config,
+                task_encoder=CookingTaskEncoder(),
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+            )
+        assert [call.kwargs for call in init.call_args_list] == [{"max_open_files": 2}]
+
+        with get_savable_loader(dataset) as loader:
+            txts = [txt for _, batch in zip(range(30), loader) for txt in batch.txts]
+        assert len(txts) == 60
+        for txt in txts:
+            m = re.fullmatch(r"<([0-9]*)\|aux\|([0-9]*)>", txt)
+            assert m, f"Invalid aux text: {txt}"
+            assert int(m.group(2)) == int(m.group(1)) + 100
+
     def test_aux_byterange_reference(self):
         blob_path = self.dataset_path / "byte_blobs"
         blob_path.mkdir()
