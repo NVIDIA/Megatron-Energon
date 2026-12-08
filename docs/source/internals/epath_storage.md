@@ -59,9 +59,12 @@ opens, so children do not inherit unfinished download events.
 
 Indexed JSONL reads, offset-index lookups, mapped-array reads without mmap, raw tar-member ranges, and
 byte-range file stores use positional readers. Indexed tar parsing also reads headers positionally.
-Byte-range stores retain up to eight recently used readers per worker by default. To change that
-limit in Python, pass a positive `max_open_files` to `ByteRangeStore`. A read already in progress
-keeps its file open until it finishes, even if eviction or store close removes its reader from the cache.
+Byte-range stores and WebDataset file stores retain up to eight recently used readers per worker by
+default. To change that limit, pass a positive `max_open_files` to `ByteRangeStore` or
+`WebdatasetFileStore`, or `file_store_max_open_files` to `get_loader` or `get_savable_loader`. The
+loader sets it on all file stores of its dataset before the workers start. A read already in
+progress keeps its file open until it finishes, even if eviction or store close removes its reader
+from the cache.
 Parquet readers use ordinary file streams. Binidx `.bin` and direct
 `.idx` reads use positional readers; the local mmap backend stays mapped.
 
@@ -122,7 +125,9 @@ limit. Each object owns a positional reader, a next-header offset, and a bounded
 buffer. Ordinary headers use `TarInfo.frombuf`; PAX, GNU long-name, and sparse metadata are decoded
 by the stdlib from an in-memory prefix. No source stream adapter or parsed-member history is kept.
 Member payloads use positional reads or reuse bytes already buffered with a header. Reading raw
-members does not change the next-header offset.
+members does not change the next-header offset. WebDataset file stores, which several threads may
+use at once, lease a cached object for each raw-member read and parse whole samples with an
+independent reader.
 
 Positional readers use `preadv` or `pread` on genuine MSC POSIX handles. Other handles serialize
 seek/read under the reader's lock. Files must remain immutable while readers or their caches are active.

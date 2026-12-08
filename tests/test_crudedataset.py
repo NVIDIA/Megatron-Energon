@@ -8,9 +8,11 @@ import io
 import logging
 import os
 import pickle
+import random
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -32,6 +34,7 @@ from megatron.energon import (
     TextSample,
     WorkerConfig,
     basic_sample_keys,
+    get_loader,
     get_processing_dataset,
     get_savable_loader,
     get_train_dataset,
@@ -51,6 +54,7 @@ from megatron.energon.flavors.common.manifest.paths import (
     INDEX_SQLITE_FILENAME,
     MAIN_FOLDER_NAME,
 )
+from megatron.energon.flavors.webdataset.file_store import WebdatasetFileStore
 from megatron.energon.media.extractor import MediaFilterConfig, MediaFilterStrategy
 from megatron.energon.media.filesystem_prepare import prepare_filesystem_dataset
 from megatron.energon.media.metadata import AVMetadata, ImageMetadata
@@ -70,6 +74,19 @@ def _noise_image_bytes(size: tuple[int, int], fmt: str, seed: int) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format=fmt)
     return buffer.getvalue()
+
+
+def _open_files_in(directory: str | os.PathLike) -> int:
+    """Count the file descriptors of this process that point into the directory."""
+    prefix = os.path.realpath(directory) + os.sep
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        count += target.startswith(prefix)
+    return count
 
 
 def _metadata_description(metadata) -> str:
@@ -216,6 +233,24 @@ class CookingTaskEncoderWithAuxByteRangeReference(CookingTaskEncoder):
     cookers = [
         Cooker(cook_aux_byterange_reference, has_tags={"crude_type": "aux_byte_range"}),
     ]
+
+
+@stateless
+def cook_aux_open_files(sample: dict, pkl_source: FileStore, byte_source: FileStore) -> TextSample:
+    idx = int(sample["txt"])
+    # The tar files of ds3 and the blob files each hold two consecutive indices.
+    d = pkl_source.get(f"{idx + 100:06d}.txt", sample)
+    blob = byte_source.get(f"blob{idx // 2:02d}.bin#bytes=0:2", sample)
+    open_tar_files = _open_files_in(os.path.join(pkl_source.get_path(), "parts"))
+    open_blob_files = _open_files_in(byte_source.get_path())
+    return TextSample(
+        **basic_sample_keys(sample),
+        text=f"<{idx}|{d}|{blob.decode()}|{os.getpid()}|{open_tar_files}|{open_blob_files}>",
+    )
+
+
+class CookingTaskEncoderWithOpenFiles(CookingTaskEncoder):
+    cookers = [Cooker(cook_aux_open_files, has_tags={"crude_type": "aux_open_files"})]
 
 
 @stateless
@@ -427,14 +462,16 @@ class TestDataset(unittest.TestCase):
         self.temp_dir.cleanup()
 
     @staticmethod
-    def create_crude_text_test_dataset(path: Path, offset: int):
+    def create_crude_text_test_dataset(path: Path, offset: int, samples_per_shard: int = 10):
         """Creates a small dummy test dataset for testing purposes."""
 
         # Create num_samples unique captions
         (path / "parts").mkdir(exist_ok=True, parents=True)
 
         # Initialize the ShardWriter
-        with wds.ShardWriter(f"{path}/parts/data-%d.tar", maxcount=10) as shard_writer:
+        with wds.ShardWriter(
+            f"{path}/parts/data-%d.tar", maxcount=samples_per_shard
+        ) as shard_writer:
             for idx in range(55):
                 # Write individual files to shards
                 shard_writer.write(
@@ -1111,6 +1148,144 @@ class TestDataset(unittest.TestCase):
             self.assertEqual(first.result(5), b"a")
             self.assertEqual(second.result(5), b"b")
             opened.assert_called_once()
+
+    def test_webdataset_file_store_reuses_readers_until_eviction_or_worker_close(self):
+        root = EPath(self.dataset_path / "ds2")
+        store = WebdatasetFileStore(root, max_open_files=1)
+        self.addCleanup(store.close)
+        with patch.object(root.fs, "open", wraps=root.fs.open) as opened:
+            # Each tar file of ds2 holds ten samples, the first one holds 000100 to 000109.
+            assert store.get("000100.txt") == b"100"
+            assert store.get("000105.pkl") == pickle.dumps({"idx": 105})
+            assert opened.call_count == 1
+
+            assert store.get("000110.txt") == b"110"
+            assert store.get("000101.txt") == b"101"
+            assert opened.call_count == 3
+
+            store.worker_close()
+            assert store.get("000101.txt") == b"101"
+            assert opened.call_count == 4
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "Needs /proc/self/fd")
+    def test_webdataset_file_store_shares_readers_across_threads(self):
+        root = EPath(self.dataset_path / "ds2")
+        parts = self.dataset_path / "ds2" / "parts"
+        tar_paths = sorted(parts.glob("*.tar"))
+        expected = {}
+        for tar_path in tar_paths:
+            with tarfile.open(tar_path) as tar:
+                for member in tar:
+                    expected[member.name] = tar.extractfile(member).read()
+        keys = sorted(expected) * 4
+        random.Random(0).shuffle(keys)
+
+        for max_open_files in (len(tar_paths), 2):
+            with self.subTest(max_open_files=max_open_files):
+                store = WebdatasetFileStore(root, max_open_files=max_open_files)
+                self.addCleanup(store.close)
+                with (
+                    patch.object(root.fs, "open", wraps=root.fs.open) as opened,
+                    ThreadPoolExecutor(8) as threads,
+                ):
+                    results = list(threads.map(store.get, keys))
+                assert results == [expected[key] for key in keys]
+                if max_open_files == len(tar_paths):
+                    # Without evictions, each tar file is opened once, even by concurrent reads.
+                    assert opened.call_count == len(tar_paths)
+                assert _open_files_in(parts) <= max_open_files
+
+                # Lowering the limit closes the least recently used readers right away.
+                store.set_max_open_files(1)
+                assert _open_files_in(parts) == 1
+                with self.assertRaises(ValueError):
+                    store.set_max_open_files(0)
+
+                store.close()
+                assert _open_files_in(parts) == 0
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "Needs /proc/self/fd")
+    def test_loader_file_store_max_open_files(self):
+        # 28 tar files and 28 blob files, each holding two consecutive indices of ds1.
+        self.create_crude_text_test_dataset(self.dataset_path / "ds3", 100, samples_per_shard=2)
+        blob_path = self.dataset_path / "blobs"
+        blob_path.mkdir()
+        for blob_idx in range(28):
+            (blob_path / f"blob{blob_idx:02d}.bin").write_bytes(f"{blob_idx:02d}".encode())
+        recipe_path = self.dataset_path / "aux_open_files_recipe.yaml"
+        recipe_path.write_text(
+            "\n".join(
+                [
+                    "__module__: megatron.energon",
+                    "__class__: Recipe",
+                    "splits:",
+                    "  train:",
+                    "    path: ds1",
+                    "    aux:",
+                    "      pkl_source: ds3",
+                    "      byte_source: byterange://blobs",
+                    "    tags:",
+                    "      crude_type: aux_open_files",
+                ]
+            )
+        )
+
+        def get_dataset():
+            return get_train_dataset(
+                recipe_path,
+                batch_size=2,
+                worker_config=WorkerConfig(rank=0, world_size=1, num_workers=2),
+                task_encoder=CookingTaskEncoderWithOpenFiles(),
+                shuffle_buffer_size=None,
+                max_samples_per_sequence=None,
+            )
+
+        with get_dataset() as dataset:
+            for value in (0, -1, True, 1.5):
+                with self.subTest(file_store_max_open_files=value):
+                    with self.assertRaises(ValueError):
+                        get_loader(dataset, file_store_max_open_files=value)
+                    with self.assertRaises(ValueError):
+                        get_savable_loader(dataset, file_store_max_open_files=value)
+
+        for get_loader_fn, worker_type, max_open_files in (
+            (get_loader, "fork", 2),
+            (get_savable_loader, "fork", None),
+            (get_savable_loader, "fork", 16),
+            (get_savable_loader, "thread", 2),
+        ):
+            with self.subTest(
+                get_loader=get_loader_fn.__name__,
+                worker_type=worker_type,
+                max_open_files=max_open_files,
+            ):
+                kwargs = {"file_store_max_open_files": max_open_files} if max_open_files else {}
+                if worker_type == "thread":
+                    kwargs["worker_type"] = "thread"
+                # Per process: the files read from, and the most files open after a lookup.
+                files_read, max_open = {}, {}
+                with get_loader_fn(get_dataset(), **kwargs) as loader:
+                    # Each worker yields 15 batches of two, more than its 27 or 28 samples.
+                    for _, batch in zip(range(30), loader):
+                        for txt in batch.txts:
+                            idx, aux, blob, pid, tars, blobs = map(int, txt[1:-1].split("|"))
+                            assert aux == idx + 100 and blob == idx // 2, txt
+                            files_read.setdefault(pid, set()).add(blob)
+                            max_tars, max_blobs = max_open.get(pid, (0, 0))
+                            max_open[pid] = (max(max_tars, tars), max(max_blobs, blobs))
+                assert _open_files_in(self.dataset_path / "ds3" / "parts") == 0
+                assert _open_files_in(blob_path) == 0
+
+                if worker_type == "thread":
+                    # The workers share this process, and another worker may be opening a file.
+                    assert list(max_open) == [os.getpid()]
+                    assert all(count <= 2 * max_open_files + 1 for count in max_open[os.getpid()])
+                else:
+                    assert len(max_open) == 2 and os.getpid() not in max_open
+                    for pid, (tars, blobs) in max_open.items():
+                        assert len(files_read[pid]) > 8
+                        expected = min(max_open_files or 8, len(files_read[pid]))
+                        assert tars == blobs == expected, (tars, blobs, expected)
 
     def test_aux_byterange_reference(self):
         blob_path = self.dataset_path / "byte_blobs"

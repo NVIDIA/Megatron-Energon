@@ -154,6 +154,9 @@ class ByteRangeStore(WorkerLocalResource, FileStore[bytes]):
     def close(self) -> None:
         self._readers.close()
 
+    def set_max_open_files(self, max_open_files: int) -> None:
+        self._readers.resize(max_open_files)
+
     def __getitem__(self, key: str) -> tuple[bytes, SourceInfo]:
         path, byte_offset, byte_size = self._parse_key(key)
         data, source_info = self._read_range_with_source(path, byte_offset, byte_size)

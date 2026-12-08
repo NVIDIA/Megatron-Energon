@@ -332,6 +332,12 @@ class SavableDataset(WorkerLocalFields, IterableDataset[T_sample], Savable, Gene
     def worker_close(self) -> None:
         """Release resources owned by the active loader worker."""
 
+    def set_file_store_max_open_files(self, max_open_files: int) -> None:
+        """Limit the files that the file stores used by this dataset keep open per worker.
+
+        Dataset wrappers propagate the limit to their children.
+        """
+
     def __enter__(self) -> Self:
         return self
 

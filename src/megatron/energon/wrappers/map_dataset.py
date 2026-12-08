@@ -128,6 +128,11 @@ class MapDataset(BaseWrapperDataset[T_sample, T_sample_out], Generic[T_sample, T
             for store in self.auxiliary_stores:
                 stack.callback(store.close)
 
+    def set_file_store_max_open_files(self, max_open_files: int) -> None:
+        super().set_file_store_max_open_files(max_open_files)
+        for store in self.auxiliary_stores:
+            store.set_max_open_files(max_open_files)
+
     def reset_state_own(self) -> None:
         self._sample_index = SampleIndex(self.worker_config, src=self)
         self._generator_sample_key = None

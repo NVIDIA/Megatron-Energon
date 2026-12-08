@@ -146,6 +146,23 @@ class ReaderCache(WorkerLocalFields, Generic[K, R]):
         if reader is not None:
             reader.close()
 
+    def resize(self, capacity: int) -> None:
+        """Change the capacity, closing the active worker's least recently used readers above it.
+
+        Active leases close when they exit.
+        """
+        if capacity < 1:
+            raise ValueError("Reader cache capacity must be positive")
+        state = self._current_state()
+        with ExitStack() as stack:
+            with state.lock:
+                self._capacity = capacity
+                while len(state.entries) > capacity:
+                    _, oldest = state.entries.popitem(last=False)
+                    reader = oldest.release()
+                    if reader is not None:
+                        stack.callback(reader.close)
+
     @contextmanager
     def acquire(self, key: K) -> Iterator[R]:
         """Keep a reader open until the context exits."""

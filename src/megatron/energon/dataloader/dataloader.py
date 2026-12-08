@@ -169,6 +169,7 @@ class DataLoader(Generic[TSample]):
         limit: int | None = None,
         worker_type: WorkerType = ForkDataLoaderWorker,
         cache_pool: CachePool | None = None,
+        file_store_max_open_files: int | None = None,
         worker_request_timeout: float | None = 60,
         worker_shutdown_timeout: float | None = None,
         # Garbage collection configuration
@@ -191,6 +192,9 @@ class DataLoader(Generic[TSample]):
             prefetch_factor: The number of samples to prefetch from each worker.
             worker_type: The type of worker to use.
             cache_pool: If set, the cache pool to use for the dataset.
+            file_store_max_open_files: If set, limits the files each file store of the dataset
+                keeps open per worker, e.g. the tar files of an auxiliary WebDataset. If None, the
+                stores keep their own limit, eight by default.
             gc_collect_every_n_steps: The number of steps after which the garbage collector is
                 called. As we're usually handling large (but few) tensors here, and the python
                 garbage collection is already full of objects just by importing, this can improve
@@ -223,6 +227,12 @@ class DataLoader(Generic[TSample]):
             not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0
         ):
             raise ValueError("limit must be a positive integer or None")
+        if file_store_max_open_files is not None and (
+            not isinstance(file_store_max_open_files, int)
+            or isinstance(file_store_max_open_files, bool)
+            or file_store_max_open_files <= 0
+        ):
+            raise ValueError("file_store_max_open_files must be a positive integer or None")
         self._epochize, self._limit = epochize, limit
         self._logical_restore = None
         self._delivered_counts = [0] * dataset.worker_config.safe_num_workers
@@ -277,6 +287,9 @@ class DataLoader(Generic[TSample]):
         self._prefetch_factor = prefetch_factor
         self._worker_type = worker_type
         self._cache_pool = NoCachePool() if cache_pool is None else cache_pool
+        if file_store_max_open_files is not None:
+            # Workers fork or start later, so each of them inherits the limit.
+            dataset.set_file_store_max_open_files(file_store_max_open_files)
         self._prefetching_samples = [[] for _ in range(self._worker_config.safe_num_workers)]
         self._exhausted_workers = [False] * self._worker_config.safe_num_workers
         if pin_memory == "automatic":
