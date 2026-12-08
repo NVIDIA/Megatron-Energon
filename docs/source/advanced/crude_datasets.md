@@ -156,20 +156,6 @@ You can specify multiple aux sources each of which can be one of
 * Path to a remote folder (use prefix `filesystem+msc://`)
 * Path to remote files that should be read by byte range (use prefix `byterange+msc://`)
 
-A prepared energon dataset used as an aux source keeps up to eight recently used tar files open in
-each worker. If your cooker looks up files from many tar files of one source, raise that limit with
-the mapping form of the entry:
-
-```yaml
-aux:
-  media:
-    path: ./media_ds
-    max_open_files: 64
-```
-
-Each worker can then keep up to `max_open_files` tar files of that source open, so make sure the open
-file limit of your training processes (`ulimit -n`) leaves room for them.
-
 In your code, the cooker will automatically receive a {py:class}`FileStore <megatron.energon.FileStore>` reference to the data source as a keyword argument:
 
 ```python
