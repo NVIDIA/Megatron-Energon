@@ -60,9 +60,11 @@ opens, so children do not inherit unfinished download events.
 Indexed JSONL reads, offset-index lookups, mapped-array reads without mmap, raw tar-member ranges, and
 byte-range file stores use positional readers. Indexed tar parsing also reads headers positionally.
 Byte-range stores and WebDataset file stores retain up to eight recently used readers per worker by
-default. To change that limit in Python, pass a positive `max_open_files` to `ByteRangeStore` or
-`WebdatasetFileStore`. A read already in progress keeps its file open until it finishes, even if
-eviction or store close removes its reader from the cache.
+default. To change that limit, pass a positive `max_open_files` to `ByteRangeStore` or
+`WebdatasetFileStore`, or `file_store_max_open_files` to `get_loader` or `get_savable_loader`. The
+loader sets it on all file stores of its dataset before the workers start. A read already in
+progress keeps its file open until it finishes, even if eviction or store close removes its reader
+from the cache.
 Parquet readers use ordinary file streams. Binidx `.bin` and direct
 `.idx` reads use positional readers; the local mmap backend stays mapped.
 

@@ -49,6 +49,9 @@ class FileStore(Generic[T]):
     def worker_close(self) -> None:
         """Release reader resources for the active worker."""
 
+    def set_max_open_files(self, max_open_files: int) -> None:
+        """Limit the files kept open per worker. Stores that open a file per read ignore it."""
+
     def get_media_metadata(self, key: str) -> MediaMetadataBase:
         """Return the media metadata for the given key if available."""
 
@@ -73,6 +76,9 @@ class FileStoreWrapper(FileStore[T]):
 
     def worker_close(self) -> None:
         self._inner.worker_close()
+
+    def set_max_open_files(self, max_open_files: int) -> None:
+        self._inner.set_max_open_files(max_open_files)
 
     def __init__(self, inner: FileStore[T]):
         self._inner = inner

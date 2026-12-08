@@ -33,6 +33,9 @@ class WebdatasetFileStore(SqliteITarEntryReader, FileStore[bytes]):
     def get_path(self) -> str:
         return str(self.base_path)
 
+    def set_max_open_files(self, max_open_files: int) -> None:
+        self.itar_files_cache.resize(max_open_files)
+
     def get_media_metadata(self, key: str) -> MediaMetadataBase:
         if self._media_metadata_available is None:
             try:

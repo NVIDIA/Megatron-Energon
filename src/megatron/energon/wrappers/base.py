@@ -109,6 +109,10 @@ class BaseWrapperDataset(SavableDataset[T_sample_out], Generic[T_sample_in, T_sa
             for dataset in {id(dataset): dataset for dataset in self.datasets}.values():
                 stack.callback(dataset.worker_close)
 
+    def set_file_store_max_open_files(self, max_open_files: int) -> None:
+        for dataset in {id(dataset): dataset for dataset in self.datasets}.values():
+            dataset.set_file_store_max_open_files(max_open_files)
+
     def _find_wrapped_dataset(self, cls: Type[SavableDataset]) -> Optional[SavableDataset]:
         """Find the outermost dataset wrapped in this dataset that is of type cls."""
 

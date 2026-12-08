@@ -30,6 +30,7 @@ def get_savable_loader(
     gc_collect_every_n_steps: int = GC_DEFAULT_EVERY_N_ITER,
     prefetch_factor: int = 2,
     cache_pool: Optional[CachePool] = None,
+    file_store_max_open_files: int | None = None,
     watchdog_timeout_seconds: Optional[float] = 60,
     watchdog_initial_timeout_seconds: Optional[float] = None,
     fail_on_timeout: bool = False,
@@ -53,6 +54,9 @@ def get_savable_loader(
         prefetch_factor: Number of pending samples per worker. Use zero for recipe migration.
             Savable datasets without deterministic sample restoration use zero automatically.
         cache_pool: If set, the cache pool to use for the dataset.
+        file_store_max_open_files: If set, limits the files each file store of the dataset keeps
+            open per worker, e.g. the tar files of an auxiliary WebDataset. If None, the stores
+            keep their own limit, eight by default.
         watchdog_timeout_seconds: The timeout in seconds. If None, the watchdog is disabled.
         watchdog_initial_timeout_seconds: The initial timeout in seconds. If None, the timeout is the same as watchdog_timeout_seconds.
         fail_on_timeout: If True, stops the whole process upon timeout, after printing a stack trace.
@@ -101,6 +105,7 @@ def get_savable_loader(
         limit=limit,
         worker_type=worker_type,
         cache_pool=cache_pool,
+        file_store_max_open_files=file_store_max_open_files,
         gc_collect_every_n_steps=gc_collect_every_n_steps,
         gc_freeze_at_start=gc_freeze_at_start,
         watchdog_timeout_seconds=watchdog_timeout_seconds,
@@ -122,6 +127,7 @@ def get_loader(
     limit: int | None = None,
     prefetch_factor: int = 2,
     cache_pool: Optional[CachePool] = None,
+    file_store_max_open_files: int | None = None,
     watchdog_timeout_seconds: Optional[float] = 60,
     watchdog_initial_timeout_seconds: Optional[float] = None,
     fail_on_timeout: bool = False,
@@ -137,6 +143,9 @@ def get_loader(
         limit: Positive output budget per rank; reset the source when the pass completes.
         worker_config: Deprecated. Please pass this to the dataset instead.
         cache_pool: If set, the cache pool to use for the dataset.
+        file_store_max_open_files: If set, limits the files each file store of the dataset keeps
+            open per worker, e.g. the tar files of an auxiliary WebDataset. If None, the stores
+            keep their own limit, eight by default.
         watchdog_timeout_seconds: The timeout in seconds. If None, the watchdog is disabled.
         watchdog_initial_timeout_seconds: The initial timeout in seconds. If None, the timeout is the same as watchdog_timeout_seconds.
         fail_on_timeout: If True, stops the whole process upon timeout, after printing a stack trace.
@@ -171,6 +180,7 @@ def get_loader(
         epochize=epochize,
         limit=limit,
         cache_pool=cache_pool,
+        file_store_max_open_files=file_store_max_open_files,
         watchdog_timeout_seconds=watchdog_timeout_seconds,
         watchdog_initial_timeout_seconds=watchdog_initial_timeout_seconds,
         fail_on_timeout=fail_on_timeout,
