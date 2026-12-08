@@ -8,9 +8,11 @@ import io
 import logging
 import os
 import pickle
+import random
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -51,6 +53,7 @@ from megatron.energon.flavors.common.manifest.paths import (
     INDEX_SQLITE_FILENAME,
     MAIN_FOLDER_NAME,
 )
+from megatron.energon.flavors.webdataset.file_store import WebdatasetFileStore
 from megatron.energon.media.extractor import MediaFilterConfig, MediaFilterStrategy
 from megatron.energon.media.filesystem_prepare import prepare_filesystem_dataset
 from megatron.energon.media.metadata import AVMetadata, ImageMetadata
@@ -1111,6 +1114,66 @@ class TestDataset(unittest.TestCase):
             self.assertEqual(first.result(5), b"a")
             self.assertEqual(second.result(5), b"b")
             opened.assert_called_once()
+
+    def test_webdataset_file_store_reuses_readers_until_eviction_or_worker_close(self):
+        root = EPath(self.dataset_path / "ds2")
+        store = WebdatasetFileStore(root, max_open_files=1)
+        self.addCleanup(store.close)
+        with patch.object(root.fs, "open", wraps=root.fs.open) as opened:
+            # Each tar file of ds2 holds ten samples, the first one holds 000100 to 000109.
+            assert store.get("000100.txt") == b"100"
+            assert store.get("000105.pkl") == pickle.dumps({"idx": 105})
+            assert opened.call_count == 1
+
+            assert store.get("000110.txt") == b"110"
+            assert store.get("000101.txt") == b"101"
+            assert opened.call_count == 3
+
+            store.worker_close()
+            assert store.get("000101.txt") == b"101"
+            assert opened.call_count == 4
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "Needs /proc/self/fd")
+    def test_webdataset_file_store_shares_readers_across_threads(self):
+        root = EPath(self.dataset_path / "ds2")
+        parts = self.dataset_path / "ds2" / "parts"
+        tar_paths = sorted(parts.glob("*.tar"))
+        expected = {}
+        for tar_path in tar_paths:
+            with tarfile.open(tar_path) as tar:
+                for member in tar:
+                    expected[member.name] = tar.extractfile(member).read()
+        keys = sorted(expected) * 4
+        random.Random(0).shuffle(keys)
+        parts_prefix = os.path.realpath(parts) + os.sep
+
+        def open_tar_files() -> int:
+            count = 0
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    target = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:
+                    continue
+                count += target.startswith(parts_prefix)
+            return count
+
+        for max_open_files in (len(tar_paths), 2):
+            with self.subTest(max_open_files=max_open_files):
+                store = WebdatasetFileStore(root, max_open_files=max_open_files)
+                self.addCleanup(store.close)
+                with (
+                    patch.object(root.fs, "open", wraps=root.fs.open) as opened,
+                    ThreadPoolExecutor(8) as threads,
+                ):
+                    results = list(threads.map(store.get, keys))
+                assert results == [expected[key] for key in keys]
+                if max_open_files == len(tar_paths):
+                    # Without evictions, each tar file is opened once, even by concurrent reads.
+                    assert opened.call_count == len(tar_paths)
+                assert open_tar_files() <= max_open_files
+
+                store.close()
+                assert open_tar_files() == 0
 
     def test_aux_byterange_reference(self):
         blob_path = self.dataset_path / "byte_blobs"

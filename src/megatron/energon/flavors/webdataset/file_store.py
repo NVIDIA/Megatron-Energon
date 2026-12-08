@@ -10,15 +10,21 @@ from megatron.energon.media.metadata import MediaMetadataBase, deserialize_media
 
 
 class WebdatasetFileStore(SqliteITarEntryReader, FileStore[bytes]):
-    """Random access to files inside a prepared WebDataset tar dataset."""
+    """Random access to files inside a prepared WebDataset tar dataset.
+
+    Args:
+        dataset_path: Path to the prepared dataset.
+        max_open_files: Positive limit on tar readers retained per worker.
+    """
 
     _media_metadata_available: bool | None
 
     _worker_local_fields = ("_media_metadata_available",)
 
-    def __init__(self, dataset_path: EPath):
+    def __init__(self, dataset_path: EPath, *, max_open_files: int = 8):
         super().__init__(
             base_path=dataset_path,
+            itar_cache_size=max_open_files,
             key_is_full_entryname=True,
             disable_cache=True,
         )

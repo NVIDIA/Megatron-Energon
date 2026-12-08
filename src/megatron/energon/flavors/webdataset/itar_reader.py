@@ -51,7 +51,8 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         part_filter: An optional filter function to select parts of the samples.
         itar_cache_size: The number of tar readers to keep open at the same time.
         sample_filter: An optional filter function to select samples by their key.
-        disable_cache: If True, opens an independent tar reader for each read.
+        disable_cache: If True, opens an independent tar reader for each sample read. Raw part
+            reads by byte offset reuse the cached readers, including from several threads.
     """
 
     base_path: EPath
@@ -84,9 +85,7 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
         self.tar_filepaths = tar_filepaths
         self.part_filter = part_filter
         self._tar_read_window_count = tar_read_window_count
-        self.itar_files_cache = ReaderCache(
-            itar_cache_size if not disable_cache else 1, self._open_cached_tar
-        )
+        self.itar_files_cache = ReaderCache(itar_cache_size, self._open_cached_tar)
         self.sample_filter = sample_filter
         self.disable_cache = disable_cache
 
@@ -152,7 +151,8 @@ class ITarReader(WorkerLocalFields, ABC, Generic[T_index]):
 
         shard_name = self.tar_filenames[raw_sample_pointer.tar_file_id]
 
-        with self._open_itarfile(raw_sample_pointer.tar_file_id) as tar_file:
+        # Positional reads leave no parser state behind, so threads can share a leased reader.
+        with self.itar_files_cache.acquire(raw_sample_pointer.tar_file_id) as tar_file:
             raw_data = tar_file.read_at(
                 raw_sample_pointer.raw_byte_offset, raw_sample_pointer.raw_byte_size
             )
