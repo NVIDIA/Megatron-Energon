@@ -19,7 +19,7 @@ import torch
 import torchvision.transforms as transforms
 
 from megatron.energon.av import AVDecoder, get_clips_uniform, get_single_frames_uniform
-from megatron.energon.av.av_reader import AVProbeIndex
+from megatron.energon.av.av_reader import AVProbeIndex, AVReaderByFrames, AVReaderByPts
 from megatron.energon.media import AVMetadata
 
 # Set multiprocessing start method to 'spawn' on macOS to avoid DataLoader cleanup issues
@@ -152,6 +152,35 @@ class TestVideoProbe(unittest.TestCase):
             for i in range(1, len(keyframes)):
                 mid = (keyframes[i - 1][1] + keyframes[i][1]) // 2
                 assert index.search_timestamp(mid, backward=False) == keyframes[i][0]
+
+
+class TestVideoSeek(unittest.TestCase):
+    def test_seek_with_buffered_frames(self) -> None:
+        # With more frame threads than frames, the final packet drains multiple frames.
+        video = io.BytesIO()
+        with av.open(video, "w", format="mp4") as output:
+            stream = output.add_stream("mpeg4", rate=8)
+            stream.width = stream.height = 16
+            stream.gop_size = 1
+            for i in range(6):
+                pixels = np.full((16, 16), i * 30, dtype=np.uint8)
+                output.mux(stream.encode(av.VideoFrame.from_ndarray(pixels, format="gray")))
+            output.mux(stream.encode())
+
+        for reader_cls in (AVReaderByFrames, AVReaderByPts):
+            for threads in (1, 8):
+                with self.subTest(reader=reader_cls.__name__, threads=threads):
+                    video.seek(0)
+                    with av.open(video) as container:
+                        stream = container.streams.video[0]
+                        stream.thread_type = "FRAME"
+                        stream.thread_count = threads
+                        reader = reader_cls(container)
+                        for i in (0, 4, 1):
+                            pts = stream.index_entries[i].timestamp
+                            target = i if reader_cls is AVReaderByFrames else pts
+                            frames = reader.seek_read(target, target)
+                            self.assertEqual([frame.pts for frame in frames], [pts])
 
 
 class TestVideoDecode(unittest.TestCase):

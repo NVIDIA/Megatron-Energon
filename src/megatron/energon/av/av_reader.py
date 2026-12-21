@@ -174,6 +174,7 @@ class AVReaderByFrames(AVReader):
             # so a forward seek should land exactly on it. backward=True can overshoot
             # to the previous keyframe when timestamps are DTS-based (e.g. MP4).
             self.input_container.seek(keyframe_ts, stream=self.stream, backward=False)
+            self.frame_iterator = self.input_container.decode(self.stream)
             self._next_frame_index = keyframe_frame_num
             frame = None
         else:
@@ -224,6 +225,7 @@ class AVReaderByPts(AVReader):
 
         if (self._next_frame_pts < keyframe_ts) or (range_start < self._next_frame_pts):
             self.input_container.seek(keyframe_ts, stream=self.stream)
+            self.frame_iterator = self.input_container.decode(self.stream)
             self._next_frame_pts = keyframe_ts
             frame = self._previous_frame = None
         else:
